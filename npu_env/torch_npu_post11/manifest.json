@@ -1,0 +1,164 @@
+{
+  "status": "installed_and_runtime_validation_passed_including_all128_l4096_mask_out",
+  "recorded_utc": "2026-11-19T16:52:47.597605+00:00",
+  "venv": "/home/b84361761/npu_load_balance/venvs/torch-npu-2.7.1.post11",
+  "activation": "source /home/b84361761/npu_load_balance/npu_env/torch_npu_post11/activate.sh",
+  "versions": {
+    "torch": "2.7.1+cpu",
+    "torch-npu": "2.7.1.post11",
+    "triton": "3.2.0",
+    "triton-ascend": "3.2.2",
+    "numpy": "1.26.4",
+    "pandas": "2.2.3"
+  },
+  "python": "3.11.15",
+  "cann": {
+    "version": "9.1.0",
+    "path": "/usr/local/Ascend/cann-9.1.0",
+    "compiler_version_info": "Version=9.1.0\nversion_dir=cann\nrequired_package_runtime_version=\"9.1\"\nrequired_package_ge-executor_version=\"9.1\"\nrequired_package_metadef_version=\"9.1\"\nrequired_package_bisheng-compiler_version=\"9.1\"\nrequired_package_tbe-tik_version=\"9.1\"\ntimestamp=20260730_231653901\n",
+    "changed": false
+  },
+  "official_cann_pairing": "9.2.0; fixed 9.1.0 validated only for the cases recorded here",
+  "wheel": {
+    "filename": "torch_npu-2.7.1.post11-cp311-cp311-manylinux_2_28_x86_64.whl",
+    "url": "https://files.pythonhosted.org/packages/a5/d5/141fb9b4f2b7c77c7cbc5765bcc880857c34ae014225bcaaa577060405ca/torch_npu-2.7.1.post11-cp311-cp311-manylinux_2_28_x86_64.whl",
+    "digests": {
+      "blake2b_256": "a5d5141fb9b4f2b7c77c7cbc5765bcc880857c34ae014225bcaaa577060405ca",
+      "md5": "1315ff89469bb6e0462d6fb45ee9618d",
+      "sha256": "a5885ce98844ea2b92df7084ba1a2b411abf31bdfeac0ec12a88415499c181ad"
+    },
+    "upload_time": "2026-10-15T08:10:10"
+  },
+  "max_jobs": 4,
+  "inductor_compile_threads": 4,
+  "device_policy": "fresh npu-smi check before each workload; one free process-free device at a time",
+  "shared_environment_versions": {
+    "triton": "3.2.0",
+    "torch": "2.7.1+cpu",
+    "triton_ascend": "3.2.2",
+    "torch_npu": "2.7.1.post8"
+  },
+  "source_patches": [],
+  "runtime": {
+    "basic": {
+      "status": "passed",
+      "physical_device": "2",
+      "result": "results/smoke-test.json"
+    },
+    "flex_attention": {
+      "status": "passed",
+      "physical_device": "6",
+      "mask": "text_image",
+      "shape": {
+        "batch": 1,
+        "q_heads": 2,
+        "kv_heads": 1,
+        "length": 256,
+        "head_dim": 128
+      },
+      "variants": 3,
+      "tensor_checks": 12,
+      "atol": 0.005,
+      "rtol": 0.005,
+      "result": "results/flex-smoke.json"
+    },
+    "ub_retest": {
+      "status": "three_original_failing_cases_passed_with_mask_out",
+      "tensor_checks": 36,
+      "summary": "results/ub-retest/summary.json",
+      "generated_kernel_audit": "results/ub-retest/exact/audit.json",
+      "mask_in_failure_diagnostics": "results/ub-retest/diagnostics/audit.json",
+      "cann_changed": false,
+      "performance_measured": false
+    },
+    "all128_dynamic_mask": {
+      "status": "passed",
+      "shape": {
+        "batch": 1,
+        "q_heads": 16,
+        "kv_heads": 8,
+        "length": 4096,
+        "head_dim": 128
+      },
+      "dtype": "bfloat16",
+      "mask_out": true,
+      "forward_tile": [
+        128,
+        128
+      ],
+      "dq_tile": [
+        128,
+        128
+      ],
+      "dkdv_tile": [
+        128,
+        128
+      ],
+      "masks": [
+        "text_image",
+        "window"
+      ],
+      "variants_per_mask": 3,
+      "tensor_checks": 24,
+      "atol": 0.005,
+      "rtol": 0.005,
+      "physical_devices_sequential": [
+        "2",
+        "6"
+      ],
+      "generated_tiles_verified": true,
+      "num_warps": 4,
+      "num_stages": 2,
+      "summary": "results/all128/summary.json",
+      "audit": "results/all128/audit.json",
+      "cann_changed": false,
+      "performance_measured": false
+    },
+    "performance_all128": {
+      "status": "passed",
+      "masks": [
+        "text_image",
+        "window"
+      ],
+      "length": 4096,
+      "all_attention_tiles": [
+        128,
+        128
+      ],
+      "mask_out": true,
+      "timing_trials": 6,
+      "samples_per_trial_per_scope": 30,
+      "cpu_reference_tensor_checks": 72,
+      "pipeline_traces": 2,
+      "core_profile_invocations": 18,
+      "core_groups_per_invocation": 28,
+      "report": "results/performance/REPORT.md",
+      "analysis": "results/performance/analysis.json",
+      "mojo_rerun": false,
+      "cann_changed": false,
+      "reduction_and_mask_precompute_included_in_e2e": true
+    }
+  },
+  "pip_check_venv": "No broken requirements found.",
+  "cann_optional_python_dependency_warnings": [
+    "ms-service-profiler 26.0.0 requires loguru, which is not installed.",
+    "ms-service-profiler 26.0.0 requires matplotlib, which is not installed.",
+    "ms-service-profiler 26.0.0 requires msguard, which is not installed.",
+    "ms-service-profiler 26.0.0 requires openpyxl, which is not installed.",
+    "ms-service-profiler 26.0.0 requires opentelemetry-exporter-otlp-proto-grpc, which is not installed.",
+    "ms-service-profiler 26.0.0 requires opentelemetry-exporter-otlp-proto-http, which is not installed.",
+    "ms-service-profiler 26.0.0 requires pydantic, which is not installed.",
+    "schedule-search 0.0.1 requires absl-py, which is not installed.",
+    "affinity-sched 26.1.0 requires argparse, which is not installed.",
+    "mindstudio-kpp 26.1.0 requires plotly, which is not installed."
+  ],
+  "limitations": [
+    "Correctness checks establish only the recorded cases on fixed CANN 9.1, not full operator compatibility.",
+    "mask_out changes preparation, backward organization and compiler hints together; no isolated causal ablation.",
+    "Post11 uses stages=2, unlike the old post8 forward=3/backward=1 configurations.",
+    "Existing CANN AclrtGetDeviceInfo warning 507899 fell back to aclrtGetMemInfo; no driver/CANN changes.",
+    "Post11 performance measured only at L4096 for text/image and window; broader tile scan remains stopped.",
+    "MFU uses nominal 378 TFLOPS BF16 Cube peak. msprof op frequency is NA; no clock locking or peak calibration.",
+    "Main-kernel MFU excludes auxiliary tasks; complete-stage and E2E scopes are reported separately."
+  ]
+}

@@ -1,0 +1,48 @@
+{
+  "status": "wheel_built_not_installed_user_switched_to_2.7.1.post11",
+  "source_repository": "https://github.com/Ascend/pytorch",
+  "source_commit": "5f727209c659113d55af2ab9b933f25b05969551",
+  "source_commit_date_utc": "2026-11-19T14:51:56Z",
+  "python": "3.11.15",
+  "pytorch": "2.14.0+cpu",
+  "torch_npu_build_version": "2.14.0.post1+git5f72720",
+  "cann_constraint": "Keep installed CANN 9.1.0 unchanged. Do not install another CANN version.",
+  "cann_path": "/usr/local/Ascend/cann-9.1.0",
+  "official_release_pairing_note": "Released PyTorch 2.14 / TorchNPU 26.2 uses CANN 9.2. This build on fixed CANN 9.1 needs explicit runtime validation.",
+  "remote_root": "/home/b84361761/npu_load_balance/source-build/torch-npu-master-5f727209",
+  "activation": "source /home/b84361761/npu_load_balance/npu_env/latest_torch_npu/activate.sh",
+  "max_jobs": 4,
+  "inductor_compile_threads": 4,
+  "architecture": "dav-3510",
+  "optional_components_disabled": [
+    "torchair",
+    "fxrt",
+    "rpc",
+    "symmetric_memory_signal_barrier_kernels"
+  ],
+  "source_patches": [
+    {
+      "file": "npu_env/latest_torch_npu/disable_optional_symm_mem.patch",
+      "sha256": "82400c31fc8d404a64af5ffc47c5af7aa620544cff2f03cca5d6e047aa5c1865",
+      "effect": "Explicit opt-out of optional NPUSHMEM symmetric memory kernels; upstream C++ unsupported-operation fallback retained. FlexAttention source unchanged.",
+      "reason": "CANN 9.1 BiSheng rejects __nop in pinned asc-devkit asc_printf_simt_impl.h:143"
+    }
+  ],
+  "old_stack_preserved": true,
+  "installed_baseline_torch_npu": "2.7.1.post8",
+  "baseline_public_release_date": "2026-07-27",
+  "baseline_release_url": "https://pypi.org/project/torch-npu/2.7.1.post8/",
+  "triton_ascend": "3.2.2",
+  "triton_wheel_url": "https://github.com/triton-lang/triton-ascend/releases/download/v3.2.2/triton_ascend-3.2.2-cp311-cp311-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl",
+  "triton_wheel_sha256": "072d9a24482d43760732f619fb73a4d1c76a70e0b1b5f1891d555cc2b31f25e1",
+  "triton_dependencies_status": "downloaded; install after build completes",
+  "unmodified_source_build": "failed in optional symmetric-memory kernel compilation; see logs/build-attempt2-symm-mem.log",
+  "build_exit_code": 0,
+  "wheels": [
+    {
+      "path": "/home/b84361761/npu_load_balance/source-build/torch-npu-master-5f727209/src/dist/torch_npu-2.14.0.post1+git5f72720-cp311-cp311-linux_x86_64.whl",
+      "sha256": "b9cc49a4ba111a4c98064a188293726a87aa9688ef11fbf549111ea59e2eb89c"
+    }
+  ],
+  "runtime_validation": "not run; user requested 2.7.1.post11 environment instead"
+}

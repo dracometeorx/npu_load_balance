@@ -1,0 +1,74 @@
+affinity-sched @ file:///root/selfgz3293124800/affinity_sched-26.1.0-py3-none-any.whl#sha256=2655f3f2191210efbc1cb064c88796837171b488039b61e01bc0af172e18791a
+annotated-types==0.8.0
+asc_op_compile_base @ file:///root/selfgz525721085/lib/asc_op_compile_base-0.1.0-py3-none-any.whl#sha256=6778bf2beb146e1d1ca7ca3c7a1c96503d2129a0693ae28d853c53c33f08dd98
+asc_opc_tool @ file:///root/selfgz525721085/lib/asc_opc_tool-0.1.0-py3-none-any.whl#sha256=b3791ea7b0f144fd010ee65b7db2cd5f51bf2d5aebb1560960dc2870187704b8
+attrs==24.2.0
+auto_tune @ file:///root/selfgz2055711092/share/info/tbe-tik/python/auto_tune-0.1.0-py3-none-any.whl#sha256=25a2aa42da74ea0bdca516daace9bcbe633dbbcbb49f96a0ae46d552c6e5c417
+# Editable install with no version control (byted-mojo-opset==0.0.3.post27)
+-e /home/b84361761/npu_load_balance/mojo_opset
+cann_ops_transformer @ file:///root/selfgz9139314154/ops_transformer/es_packages/whl/cann_ops_transformer-1.0.0-py3-none-any.whl#sha256=ba162b9e1b3a89963f563930a266902fae4f84159ad9a663b187950227bb4c9d
+cannsim @ file:///usr/local/Ascend/cann-9.1.0/tools/simulator/bin/cannsim-0.1.0-py3-none-any.whl#sha256=34661b2a729c1f301aef00e3765ee439fda13be2fe65cfd2e6ef662e97a10926
+cmake==4.4.2
+dataflow @ file:///root/selfgz131411463/x86_64-linux/lib64/dataflow-0.0.1-py3-none-any.whl#sha256=fa691eaab113be4bad18f4cf4837501144e5cfc1117e95d7eabb564ddfcbe7f5
+decorator==5.1.1
+einops==0.8.2
+es_cv @ file:///root/selfgz87265784/ops_cv/es_packages/whl/es_cv-1.0.0-py3-none-any.whl#sha256=001536b6866b783df76d7c19fe9e34005a56f8a49125731cd64d6a0ced5bf4d1
+es_hccl @ file:///usr/local/Ascend/cann/ops_hccl/es_packages/whl/es_hccl-1.0.0-py3-none-any.whl#sha256=e2390631aa5aee92b844a817bbefac7072de79ad52f564616d838a09291bb6af
+es_math @ file:///root/selfgz2607915568/ops_math/es_packages/whl/es_math-1.0.0-py3-none-any.whl#sha256=da053498d5f2441804aa045b9dca87860553908391cd64736835e368ec294b72
+es_nn @ file:///root/selfgz5213724576/ops_nn/es_packages/whl/es_nn-1.0.0-py3-none-any.whl#sha256=d21f3fbd4265ec30f6a2df51125bf4031d3acabf8ed16127f48ab1aaa5ffefe9
+es_transformer @ file:///root/selfgz9139314154/ops_transformer/es_packages/whl/es_transformer-1.0.0-py3-none-any.whl#sha256=4ac77a6dbbc4a987167e76af3ad32d9558b61262e86c9c0931a6e8c756cc0f33
+execnet==2.1.2
+filelock==3.29.0
+fsspec==2026.4.0
+ge-py @ file:///root/selfgz131411463/x86_64-linux/lib64/ge_py-0.0.1-py3-none-any.whl#sha256=e3e8c2c5b941b64fb96fc9b21ad92847fa5e700037918d6cd720a3a8458c20d4
+ge-py-pass-bridge @ file:///root/selfgz131411463/x86_64-linux/lib64/ge_py_pass_bridge-0.0.1-cp311-cp311-linux_x86_64.whl#sha256=9850b0e4abaf7c5521c479c1235d3496159587da60867d59c4deb89e668c2ef4
+hccl @ file:///root/selfgz3925727430/x86_64-linux/lib64/hccl-0.1.0-py3-none-any.whl#sha256=30d0eec4933c50d3bdddca6f3a0279fbf5757b25e97828f1c702d002f519152d
+iniconfig==2.3.0
+Jinja2==3.1.6
+llm_datadist @ file:///root/selfgz1801413166/hixl/lib/llm_datadist-0.0.1-py3-none-any.whl#sha256=def47002aaf2229c994b175acf528ebf2900049b07732a50f5e5d7c8d673c8a2
+llm_datadist_v1 @ file:///root/selfgz131411463/x86_64-linux/lib64/llm_datadist_v1-0.0.1-py3-none-any.whl#sha256=5b3e2cfd362a402af23873da69e901e1002761efc52f3a99f1bbd63a5068ca0b
+MarkupSafe==3.0.3
+mindstudio-kl @ file:///usr/local/Ascend/cann-9.1.0/mindstudio-operator-tools/mindstudio_kl-26.1.0-py3-none-any.whl#sha256=8408c2348a177dfca4dd9180cb179932548ce88ac2d781297d2b106278462bc2
+mindstudio-kpp @ file:///usr/local/Ascend/cann-9.1.0/mindstudio-operator-tools/mindstudio_kpp-26.1.0-py3-none-manylinux_2_17_x86_64.whl#sha256=31327f34c324ae2a755bf04bb5f5c4fe2fc9ff1616daac97162b1be41da77031
+mindstudio-opgen @ file:///usr/local/Ascend/cann-9.1.0/tools/mindstudio_opgen-26.0.0-py3-none-any.whl#sha256=2cf90eb09ab53c7368e579f8086b8ba9bf027c823d65f6863b73dca4b3f65062
+mindstudio-opst @ file:///usr/local/Ascend/cann-9.1.0/mindstudio-operator-tools/mindstudio_opst-26.1.0-py3-none-any.whl#sha256=bb87f9e98d6cc969e91656afbd6a536e577aaba6bad07cbabfe179aaf01f63e1
+mpmath==1.3.0
+ms_service_profiler @ file:///root/selfgz337876361/ms_service_profiler-26.0.0-py3-none-linux_x86_64.whl#sha256=93647fc1610eefe429833745f86b90d97f4e7a8ffa68090a59051182ace19be0
+msobjdump @ file:///usr/local/Ascend/cann-9.1.0/tools/msobjdump-0.1.0-py3-none-any.whl#sha256=311983f1ddaac6dfa81538516bd3295e7e1bc10f02fa344efad6b554eb282513
+mspti @ file:///usr/local/Ascend/cann-9.1.0/tools/mspti/python/mspti-26.1.0-py3-none-any.whl#sha256=863f2d29d3a87b840800b274578696b99e9e76c59d93c20ba0ca532bf61c6238
+networkx==3.6.1
+ninja==1.13.0
+numpy==1.26.4
+op_compile_tool @ file:///root/selfgz2055711092/share/info/tbe-tik/python/op_compile_tool-0.1.0-py3-none-any.whl#sha256=f2defcdc68d5525afc12c5109418a3dda5dae8788c2683b67605fd50464d9f5d
+opc_tool @ file:///root/selfgz2055711092/share/info/tbe-tik/python/opc_tool-0.1.0-py3-none-any.whl#sha256=08ee99aa1a088b9d92633025c58ca07fa385771624216c34bcdf9af827702ceb
+optype_collector @ file:///usr/local/Ascend/cann-9.1.0/tools/optype_collector-0.1.0-py3-none-any.whl#sha256=73f6ead4dd52c59d29fdb7e9d895344a8dae97b4a63034ef6e29fbcb49d90d65
+packaging==26.3
+pandas==3.0.5
+pluggy==1.6.0
+prettytable==3.19.0
+psutil==6.0.0
+pybind11==3.1.0
+pydantic==2.14.3
+pydantic_core==2.50.4
+pypto @ file:///usr/local/Ascend/cann/x86_64-linux/lib64/pypto-0.2.1-cp37-abi3-manylinux2014_x86_64.whl#sha256=2716e350da7ed4f6922244798b49ce4db3dfe935b6e1b0eecb2e774e34e66967
+pytest==8.3.2
+pytest-xdist==3.6.1
+python-dateutil==2.9.0.post0
+PyYAML==6.0.3
+schedule_search @ file:///root/selfgz2055711092/share/info/tbe-tik/python/schedule_search-0.1.0-py3-none-any.whl#sha256=f2308a9d2a74728d607d4b70580084f89415878753769847a2b961c4c779792b
+scipy==1.13.1
+setuptools-scm==10.3.4
+show_kernel_debug_data @ file:///usr/local/Ascend/cann-9.1.0/tools/show_kernel_debug_data-0.1.0-py3-none-any.whl#sha256=89ebb146a313d10c99bac970df95e9a6ab1aaabde6c74b3ce61429bb8f17f05d
+six==1.17.0
+superkernel @ file:///root/selfgz1807425914/graph_autofusion/lib/superkernel-0.1.0-py3-none-any.whl#sha256=9dd7b87b06576a2ce16c70f4d0149e017ba8709498f6c0cc847844c03878dd6d
+sympy==1.14.0
+tabulate==0.10.0
+te @ file:///root/selfgz2055711092/share/info/tbe-tik/python/te-0.4.0-py3-none-any.whl#sha256=4a2952dd5fadd93bcb0e98091e51795c49eb4a2baf5b2d0b30ac0e256af50160
+torch==2.7.1+cpu
+torch_npu==2.7.1.post8
+triton==3.2.0
+triton_ascend==3.2.2
+typing-inspection==0.4.5
+typing_extensions==4.16.0
+vcs-versioning==2.6.0
+wcwidth==0.9.4

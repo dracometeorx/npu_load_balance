@@ -1,0 +1,13 @@
+WARNING: The directory '/home/b84361761/.cache/pip' or its parent directory is not owned or is not writable by the current user. The cache has been disabled. Check the permissions and owner of that directory. If executing pip with sudo, you should use sudo's -H flag.
+ms-service-profiler 26.0.0 requires loguru, which is not installed.
+ms-service-profiler 26.0.0 requires matplotlib, which is not installed.
+ms-service-profiler 26.0.0 requires msguard, which is not installed.
+ms-service-profiler 26.0.0 requires openpyxl, which is not installed.
+ms-service-profiler 26.0.0 requires opentelemetry-exporter-otlp-proto-grpc, which is not installed.
+ms-service-profiler 26.0.0 requires opentelemetry-exporter-otlp-proto-http, which is not installed.
+ms-service-profiler 26.0.0 requires tzdata, which is not installed.
+schedule-search 0.0.1 requires absl-py, which is not installed.
+affinity-sched 26.1.0 requires argparse, which is not installed.
+mindstudio-kpp 26.1.0 requires plotly, which is not installed.
+byted-mojo-opset 0.0.3.post27 requires byted-xpu-graph, which is not installed.
+ms-service-profiler 26.0.0 has requirement pandas~=2.2, but you have pandas 3.0.5.

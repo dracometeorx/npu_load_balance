@@ -1,0 +1,15 @@
+# Separate upstream repository
+mojo_opset/
+
+# Large raw profiler outputs, logs, and traces
+npu_env/*/results/
+
+# Binary presentation decks / assets
+presentations/
+
+# Python / OS / Editor caches
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.venv/
+.DS_Store

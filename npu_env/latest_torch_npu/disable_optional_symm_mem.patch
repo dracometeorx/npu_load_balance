@@ -1,0 +1,15 @@
+diff --git a/cmake/NPUSymmetricMemory.cmake b/cmake/NPUSymmetricMemory.cmake
+--- a/cmake/NPUSymmetricMemory.cmake
++++ b/cmake/NPUSymmetricMemory.cmake
+@@ -1,4 +1,11 @@
+ include_guard(GLOBAL)
+ 
++# Local build opt-out for the fixed CANN 9.1 toolchain. The upstream C++
++# implementation already reports unsupported signal/barrier operations.
++if("$ENV{TORCH_NPU_DISABLE_SYMM_MEM}" STREQUAL "1")
++  message(STATUS "Skipping optional symmetric memory kernels: explicit build opt-out")
++  return()
++endif()
++
+ # torch-npu selects its libtorch build by presence, not by boolean value.
+ if(DEFINED BUILD_LIBTORCH)

@@ -1,0 +1,322 @@
+"""Fast CPU-only unit tests for M1.2 GQA+Causal kernels and bench harness."""
+from __future__ import annotations
+
+import ast
+import importlib
+from pathlib import Path
+import sys
+
+HERE = Path(__file__).resolve().parent
+if str(HERE) not in sys.path:
+    sys.path.insert(0, str(HERE))
+
+import bench_m12
+import test_m11_cpu
+
+
+def _cdiv(a: int, b: int) -> int:
+    return (a + b - 1) // b
+
+
+def _decode_split_q_py(item_idx: int, n_q: int, n_kv: int, n_split: int, s_split: int):
+    found = 0
+    res = (0, 0, 0, 0, 0)
+    cursor = 0
+    tw_max = max(_cdiv(n_q, s_split), n_q - n_split)
+    for tw in range(tw_max, 0, -1):
+        for c in range(n_split):
+            w_col = n_q - c
+            base, rem = divmod(w_col, s_split)
+            for s in range(s_split):
+                sw = base + (1 if s < rem else 0)
+                if sw == tw:
+                    if found == 0 and cursor == item_idx:
+                        found = 1
+                        q_off = c + s * base + min(s, rem)
+                        res = (c, 1, c * s_split + s, q_off, q_off + sw)
+                    cursor += 1
+        uc = n_q - tw
+        if uc >= n_split and uc < n_kv:
+            if found == 0 and cursor == item_idx:
+                found = 1
+                res = (uc, 0, 0, uc, n_q)
+            cursor += 1
+    assert found == 1, f"item_idx={item_idx} out of range for n_q={n_q}"
+    return res
+
+
+def test_ast_and_imports():
+    src = (HERE / "swa_m12_causal.py").read_text(encoding="utf-8")
+    tree = ast.parse(src)
+    jit_fns = [
+        n for n in tree.body
+        if isinstance(n, ast.FunctionDef) and any("jit" in ast.dump(d) for d in n.decorator_list)
+    ]
+    assert len(jit_fns) >= 10
+    for fn in jit_fns:
+        for sub in ast.walk(fn):
+            if isinstance(sub, ast.BoolOp):
+                assert len(sub.values) <= 2, f"Chained BoolOp in {fn.name} line {sub.lineno}"
+
+    used_stubs = test_m11_cpu._install_minimal_stubs_if_needed()
+    if used_stubs:
+        class StrictConfig:
+            def __init__(self, kwargs, num_warps=4, num_stages=2, num_ctas=1, maxnreg=None, pre_hook=None):
+                self.kwargs = dict(kwargs)
+                self.num_warps = num_warps
+                self.num_stages = num_stages
+                self.num_ctas = num_ctas
+                self.maxnreg = maxnreg
+                self.pre_hook = pre_hook
+        sys.modules["triton"].Config = StrictConfig
+
+    # Also verify AST triton.Config keyword safety regardless of stub/real triton
+    allowed_cfg_kw = {"kwargs", "num_warps", "num_stages", "num_ctas", "maxnreg", "pre_hook"}
+    for sub in ast.walk(tree):
+        if isinstance(sub, ast.Call) and isinstance(sub.func, ast.Attribute) and sub.func.attr == "Config":
+            for kw in sub.keywords:
+                assert kw.arg in allowed_cfg_kw, f"Invalid triton.Config kwarg {kw.arg!r} at line {sub.lineno}"
+
+    mod = importlib.import_module("swa_m12_causal")
+    assert hasattr(mod, "swa_m12_causal_fwd_impl")
+    assert hasattr(mod, "swa_m12_causal_bwd_impl")
+    assert hasattr(mod, "swa_fwd_impl")
+    assert hasattr(mod, "swa_bwd_impl")
+
+
+def test_dual_die_zigzag_and_affinity():
+    n_programs = 28
+    die_cores = 14
+    bm = bn = 128
+
+    # Test both bsz=1 target shapes and bsz=2 varlen packed batches, plus GQA_INTERLEAVE=True/False
+    configs = [
+        ([(1024, 1024)], 12, 4, False, True),
+        ([(1024, 1024)], 12, 4, False, False),
+        ([(4096, 4096)], 16, 8, False, False),
+        ([(4096, 4096)], 16, 8, True, False),
+        ([(16384, 16384)], 16, 8, False, False),
+        ([(52000, 52000)], 16, 8, False, False),
+        ([(512, 512), (1024, 1024)], 16, 8, False, True),
+        ([(768, 1024), (2048, 2048)], 16, 8, True, False),
+    ]
+
+    for seqs, hq_num, hkv_num, gqa_interleave, split_q in configs:
+        h_die = hkv_num // 2
+        hq_group = hq_num // 2
+        gqa_group = hq_num // hkv_num
+
+        # 1) Fwd / dQ coordinate bijection + die affinity
+        seen_q = set()
+        expected_q = set()
+        for b_id, (q_len, _) in enumerate(seqs):
+            nq = _cdiv(q_len, bm)
+            for q_row in range(nq):
+                for hq in range(hq_num):
+                    expected_q.add((b_id, hq, q_row))
+
+        for pid in range(n_programs):
+            die_id = pid // die_cores
+            core_local = pid % die_cores
+            cursor = 0
+            for b_id, (q_len, _) in enumerate(seqs):
+                nq = _cdiv(q_len, bm)
+                tasks_per_die = nq * hq_group
+                w_start = cursor // die_cores
+                w_end = _cdiv(cursor + tasks_per_die, die_cores)
+                for w in range(w_start, w_end):
+                    slot = core_local if (w % 2 == 0) else (die_cores - 1 - core_local)
+                    local_id = w * die_cores + slot - cursor
+                    if 0 <= local_id < tasks_per_die:
+                        q_row = local_id // hq_group
+                        hq_loc = local_id % hq_group
+                        if gqa_interleave:
+                            hkv_loc = hq_loc % h_die
+                            g_rpt = hq_loc // h_die
+                            hkv = die_id * h_die + hkv_loc
+                            hq = hkv + g_rpt * hkv_num
+                        else:
+                            hq = die_id * hq_group + hq_loc
+                            hkv = hq // gqa_group
+                        # Verify die affinity: hkv strictly on die_id
+                        assert die_id * h_die <= hkv < (die_id + 1) * h_die
+                        key = (b_id, hq, q_row)
+                        assert key not in seen_q, f"Duplicate Fwd/dQ task {key}"
+                        seen_q.add(key)
+                cursor += tasks_per_die
+        assert seen_q == expected_q
+
+        # 2) dK/dV coordinate bijection + die affinity + Split-Q partition + balance
+        seen_kv = set()
+        core_loads = [0] * n_programs
+        split_slices_by_col = {}
+        for pid in range(n_programs):
+            die_id = pid // die_cores
+            core_local = pid % die_cores
+            cursor = 0
+            for b_id, (q_len, kv_len) in enumerate(seqs):
+                nq = _cdiv(q_len, bm)
+                nk = _cdiv(kv_len, bn)
+                kv_comp = kv_len - q_len
+                use_sq = split_q and (kv_comp == 0) and (nk * h_die < 2 * die_cores) and (nq > 5)
+                n_split = min(min(nk, 8), max(nq - 5, 0)) if use_sq else 0
+                s_split = 3 if nq > 10 else 2
+                items_per_head = (n_split * s_split + (nk - n_split)) if n_split > 0 else nk
+                tasks_per_die = items_per_head * h_die
+                w_start = cursor // die_cores
+                w_end = _cdiv(cursor + tasks_per_die, die_cores)
+                for w in range(w_start, w_end):
+                    slot = core_local if (w % 2 == 0) else (die_cores - 1 - core_local)
+                    local_id = w * die_cores + slot - cursor
+                    if 0 <= local_id < tasks_per_die:
+                        item_idx = local_id // h_die
+                        hkv = die_id * h_die + (local_id % h_die)
+                        assert die_id * h_die <= hkv < (die_id + 1) * h_die
+                        if n_split > 0:
+                            kv_col, out_mode, out_slot, qb, qe = _decode_split_q_py(item_idx, nq, nk, n_split, s_split)
+                        else:
+                            kv_col, out_mode, out_slot = item_idx, 0, 0
+                            qb = max(kv_col * bn - kv_comp, 0) // bm
+                            qe = nq
+                        key = (b_id, hkv, kv_col, out_mode, out_slot)
+                        assert key not in seen_kv, f"Duplicate dK/dV task {key}"
+                        seen_kv.add(key)
+                        split_slices_by_col.setdefault((b_id, hkv, kv_col), []).append((qb, qe, out_mode, out_slot))
+                        core_loads[pid] += max(0, qe - qb)
+                cursor += tasks_per_die
+
+        # Verify every (b_id, hkv, kv_col) partitions [q_act_beg, NQ) cleanly
+        for b_id, (q_len, kv_len) in enumerate(seqs):
+            nq = _cdiv(q_len, bm)
+            nk = _cdiv(kv_len, bn)
+            kv_comp = kv_len - q_len
+            for hkv in range(hkv_num):
+                for kv_col in range(nk):
+                    expected_beg = max(kv_col * bn - kv_comp, 0) // bm
+                    spans = sorted(split_slices_by_col[(b_id, hkv, kv_col)])
+                    cur = expected_beg
+                    for qb, qe, om, os_id in spans:
+                        assert qb == cur and qe > qb, f"Bad split span {spans} at {(b_id, hkv, kv_col)}"
+                        cur = qe
+                    assert cur == nq
+
+        # Verify load balance on bsz=1 targets
+        if len(seqs) == 1:
+            L = seqs[0][0]
+            mean_load = sum(core_loads) / n_programs
+            max_over_mean = max(core_loads) / mean_load
+            active = sum(1 for x in core_loads if x > 0)
+            assert active == 28
+            if L >= 4096:
+                assert max_over_mean <= 1.02, f"L={L} max/mean={max_over_mean}"
+            elif L == 1024 and split_q:
+                assert max_over_mean <= 1.18, f"L=1024 split_q max/mean={max_over_mean}"
+
+
+def test_full_partial_tile_coverage():
+    bm = bn = 128
+    for L, kv_comp in ((1024, 0), (4096, 0), (16384, 0), (52000, 0), (1024, 256), (1000, 37)):
+        q_len = L
+        kv_len = L + kv_comp
+        nq = _cdiv(q_len, bm)
+        nk = _cdiv(kv_len, bn)
+
+        # 1) Fwd / dQ coverage
+        for q_row in range(nq):
+            q0 = q_row * bm
+            qlen = min(bm, q_len - q0)
+            q_pos = q0 + kv_comp
+            total_b = _cdiv(q_pos + qlen, bn)
+            f_beg = 0
+            f_end = min(max(0, min((q_pos + 1) // bn, kv_len // bn)), total_b)
+            p_beg = f_end
+            p_end = total_b
+            assert f_beg == 0 and f_end <= p_beg and p_end == total_b
+
+            # Check every full tile is 100% causal and non-OOB on K/V
+            for kv_col in range(f_beg, f_end):
+                k0 = kv_col * bn
+                k1 = k0 + bn
+                assert k1 <= kv_len
+                assert (q_pos) >= (k1 - 1), f"Non-causal tile in full: q_pos={q_pos}, k1={k1}"
+
+            # Check tiles >= total_b have zero causal pairs
+            for kv_col in range(total_b, nk):
+                k0 = kv_col * bn
+                assert (q_pos + qlen - 1) < k0
+
+        # 2) dK / dV coverage (including 52000 % 128 = 32 OOB tail guard)
+        seen_pairs = set()
+        for kv_col in range(nk):
+            k0 = kv_col * bn
+            k1 = min(k0 + bn, kv_len)
+            klen = k1 - k0
+            q_act_beg = max(k0 - kv_comp, 0) // bm
+            q_act_end = nq
+
+            full_q_floor = k1 - 1 - kv_comp
+            f_beg_full = max(q_act_beg, _cdiv(max(full_q_floor, 0), bm))
+            f_end_full = max(f_beg_full, min(q_act_end, q_len // bm))
+            f_beg = f_beg_full if klen == bn else q_act_beg
+            f_end = f_end_full if klen == bn else q_act_beg
+
+            p_top_beg, p_top_end = q_act_beg, min(f_beg, q_act_end)
+            p_bot_beg, p_bot_end = max(f_end, q_act_beg), q_act_end
+
+            # Partition check
+            tiles_top = list(range(p_top_beg, p_top_end))
+            tiles_full = list(range(f_beg, f_end))
+            tiles_bot = list(range(p_bot_beg, p_bot_end))
+            assert tiles_top + tiles_full + tiles_bot == list(range(q_act_beg, q_act_end))
+
+            # Full tile OOB & causal invariant
+            for q_row in tiles_full:
+                q0 = q_row * bm
+                q1 = q0 + bm
+                assert q1 <= q_len, f"OOB Q tail leaked into full: q1={q1} > q_len={q_len}"
+                assert k1 <= kv_len, f"OOB KV tail leaked into full: k1={k1} > kv_len={kv_len}"
+                assert (q0 + kv_comp) >= (k1 - 1)
+
+            for q_row in tiles_top + tiles_full + tiles_bot:
+                seen_pairs.add((q_row, kv_col))
+
+        # Check every active causal tile (q_row, kv_col) is in seen_pairs
+        for q_row in range(nq):
+            q0 = q_row * bm
+            q1 = min(q0 + bm, q_len)
+            for kv_col in range(nk):
+                k0 = kv_col * bn
+                if (q1 - 1 + kv_comp) >= k0:
+                    assert (q_row, kv_col) in seen_pairs, f"Missed active tile {(q_row, kv_col)} at L={L}"
+
+    # Explicit 52000 tail check: kv_col=406 and q_row=406 never full
+    assert 52000 % 128 == 32
+
+
+def test_split_q_all_small_nq():
+    for nq in range(6, 15):
+        n_split = min(min(nq, 8), max(nq - 5, 0))
+        s_split = 3 if nq > 10 else 2
+        total_items = n_split * s_split + (nq - n_split)
+        seen = []
+        for idx in range(total_items):
+            col, om, os_id, qb, qe = _decode_split_q_py(idx, nq, nq, n_split, s_split)
+            seen.append((col, qb, qe, om, os_id))
+        # Verify weights are non-increasing across idx
+        weights = [qe - qb for _, qb, qe, _, _ in seen]
+        assert weights == sorted(weights, reverse=True)
+
+
+def main() -> int:
+    test_ast_and_imports()
+    test_dual_die_zigzag_and_affinity()
+    test_full_partial_tile_coverage()
+    test_split_q_all_small_nq()
+    cases = bench_m12.build_m12_cases("all")
+    assert len(cases) == 4
+    print("All M1.2 CPU unit tests passed.")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
