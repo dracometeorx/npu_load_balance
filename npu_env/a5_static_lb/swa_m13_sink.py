@@ -26,9 +26,52 @@ import triton.language as tl
 from mojo_opset.backends.ttx.kernels.npu.utils import get_num_cores
 from mojo_opset.backends.ttx.kernels.npu.utils import is_910
 
+try:
+    from .swa_m11 import gen_mask_causal_with_window, get_mask_causal_with_window
+except ImportError:
+    from swa_m11 import gen_mask_causal_with_window, get_mask_causal_with_window
+
 
 _S1_MAX_SLOTS = 16
 _S2_MAX_SLOTS = 12
+_NARROW_SINK_BAND_CACHE: Dict[Tuple[str, int, int], torch.Tensor] = {}
+
+
+def get_narrow_sink_band(block_m: int = 128, block_n_sink: int = 16, device: Any = "npu") -> torch.Tensor:
+    """Build or fetch a cached (3*BM, BN_sink) bool band tensor for S2 narrow-sink partial tiles."""
+    dev_obj = torch.device(device)
+    dev_key = f"{dev_obj.type}:{dev_obj.index if dev_obj.index is not None else 0}"
+    cache_key = (dev_key, int(block_m), int(block_n_sink))
+    cached = _NARROW_SINK_BAND_CACHE.get(cache_key)
+    if cached is not None:
+        return cached
+    r = torch.arange(3 * block_m, dtype=torch.int32)[:, None] - block_m
+    c = torch.arange(block_n_sink, dtype=torch.int32)[None, :]
+    band = (r >= c).contiguous().to(device=dev_obj)
+    _NARROW_SINK_BAND_CACHE[cache_key] = band
+    return band
+
+
+@triton.jit
+def _load_narrow_sink_band(
+    sink_band_ptr,
+    q_pos,
+    sk_start,
+    BLOCK_M: tl.constexpr,
+    BLOCK_N_SINK: tl.constexpr,
+):
+    d = q_pos - sk_start
+    d_clamped = max(min(d, BLOCK_M), -BLOCK_M)
+    r0 = (BLOCK_M + d_clamped).to(tl.int32)
+    band_ptr = tl.make_block_ptr(
+        base=sink_band_ptr,
+        shape=(3 * BLOCK_M, BLOCK_N_SINK),
+        strides=(BLOCK_N_SINK, 1),
+        offsets=(r0, 0),
+        block_shape=(BLOCK_M, BLOCK_N_SINK),
+        order=(1, 0),
+    )
+    return tl.load(band_ptr, boundary_check=(0, 1), padding_option="zero")
 
 
 def _default_unit_flag() -> bool:
@@ -125,6 +168,7 @@ def _m13_bwd_dkdv_block(
 @triton.jit
 def _m13_exec_fwd_task(
     o_ptr, o_f32_ptr, lse_ptr, q_ptr, k_ptr, v_ptr,
+    causal_mask_ptr, causal_mask_m_size: tl.constexpr, causal_mask_n_size: tl.constexpr, sink_band_ptr,
     q_start, kv_start, q_seq_len, kv_seq_len, kv_computed_len,
     hq, hkv, q_row,
     scale,
@@ -144,6 +188,7 @@ def _m13_exec_fwd_task(
     q_block_start = q_row * BLOCK_M
     q_block_len = min(BLOCK_M, q_seq_len - q_block_start)
     q_pos = q_block_start + kv_computed_len
+    TMPL_GW: tl.constexpr = GLOBAL_WINDOW if SINK_MODE == 1 else 0
 
     cur_q_block_ptr = tl.make_block_ptr(
         base=q_ptr + q_start * stride_qt + hq * stride_qh,
@@ -159,19 +204,18 @@ def _m13_exec_fwd_task(
     l_i = tl.zeros((BLOCK_M,), dtype=tl.float32)
     acc = tl.zeros((BLOCK_M, HEAD_DIM), dtype=tl.float32)
 
-    q_pos_offs = (q_pos + tl.arange(0, BLOCK_M))[:, None]
     num_total_blocks = tl.cdiv(q_pos + q_block_len, BLOCK_N)
     k_act_beg = max(q_pos - LOCAL_WINDOW, 0) // BLOCK_N
     k_act_end = num_total_blocks
 
     if GLOBAL_WINDOW > 0:
         if SINK_MODE == 2:
-            # S2 Narrow-Sink Pass on [0, GLOBAL_WINDOW) with BLOCK_N_SINK
+            # S2 Narrow-Sink Pass on [0, GLOBAL_WINDOW) with BLOCK_N_SINK (mask-out prebuilt bool band)
             gw_sink_chunks = min(tl.cdiv(GLOBAL_WINDOW, BLOCK_N_SINK), tl.cdiv(q_pos + q_block_len, BLOCK_N_SINK))
             for sj in range(0, gw_sink_chunks):
                 sk_start = sj * BLOCK_N_SINK
-                sk_offs = (sk_start + tl.arange(0, BLOCK_N_SINK))[None, :]
-                s_mask = (q_pos_offs >= sk_offs) & (sk_offs < min(GLOBAL_WINDOW, kv_seq_len))
+                sk_valid = ((sk_start + tl.arange(0, BLOCK_N_SINK)) < min(GLOBAL_WINDOW, kv_seq_len))[None, :]
+                s_mask = _load_narrow_sink_band(sink_band_ptr, q_pos, sk_start, BLOCK_M, BLOCK_N_SINK) & sk_valid
                 cur_sk_ptr = tl.make_block_ptr(
                     base=k_ptr + kv_start * stride_kt + hkv * stride_kh,
                     shape=(kv_seq_len, HEAD_DIM),
@@ -195,9 +239,11 @@ def _m13_exec_fwd_task(
             # Local [G, 128) overlap only when k_act_beg == 0
             if k_act_beg == 0:
                 k_offs0 = tl.arange(0, BLOCK_N)[None, :]
-                loc0_mask = ((q_pos_offs >= k_offs0) & (q_pos_offs <= k_offs0 + LOCAL_WINDOW)) & (
-                    (k_offs0 >= GLOBAL_WINDOW) & (k_offs0 < kv_seq_len)
+                loc0_band = gen_mask_causal_with_window(
+                    causal_mask_ptr, causal_mask_m_size, causal_mask_n_size,
+                    BLOCK_M, BLOCK_N, q_pos, 0, TMPL_GW, LOCAL_WINDOW, q_seq_len, kv_seq_len,
                 )
+                loc0_mask = loc0_band & ((k_offs0 >= GLOBAL_WINDOW) & (k_offs0 < kv_seq_len))
                 cur_k0 = tl.make_block_ptr(
                     base=k_ptr + kv_start * stride_kt + hkv * stride_kh,
                     shape=(kv_seq_len, HEAD_DIM), strides=(stride_kt, stride_kd),
@@ -213,13 +259,16 @@ def _m13_exec_fwd_task(
                 )
             loc_beg = max(1, k_act_beg)
         else:
-            # S1: Process [0, gw_end) with SWA+Sink mask, then [max(gw_end, k_act_beg), k_act_end) cleanly
+            # S1: Process [0, gw_end) with prebuilt SWA+Sink mask-out template
             gw_end = min(tl.cdiv(GLOBAL_WINDOW, BLOCK_N), num_total_blocks)
             for kv_col in range(0, gw_end):
                 kv_block_start = kv_col * BLOCK_N
-                k_offs = (kv_block_start + tl.arange(0, BLOCK_N))[None, :]
-                in_band = (q_pos_offs <= k_offs + LOCAL_WINDOW) | (k_offs < GLOBAL_WINDOW)
-                mask = (q_pos_offs >= k_offs) & (in_band & (k_offs < kv_seq_len))
+                kv_valid = ((kv_block_start + tl.arange(0, BLOCK_N)) < kv_seq_len)[None, :]
+                mask = gen_mask_causal_with_window(
+                    causal_mask_ptr, causal_mask_m_size, causal_mask_n_size,
+                    BLOCK_M, BLOCK_N, q_pos, kv_block_start,
+                    TMPL_GW, LOCAL_WINDOW, q_seq_len, kv_seq_len,
+                ) & kv_valid
                 cur_k = tl.make_block_ptr(
                     base=k_ptr + kv_start * stride_kt + hkv * stride_kh,
                     shape=(kv_seq_len, HEAD_DIM), strides=(stride_kt, stride_kd),
@@ -245,8 +294,12 @@ def _m13_exec_fwd_task(
     # Local 3-segment: [loc_beg, f_beg) partial, [f_beg, f_end) full (mask-free), [f_end, loc_end) partial
     for kv_col in range(loc_beg, f_beg):
         kv_block_start = kv_col * BLOCK_N
-        k_offs = (kv_block_start + tl.arange(0, BLOCK_N))[None, :]
-        mask = ((q_pos_offs >= k_offs) & (q_pos_offs <= k_offs + LOCAL_WINDOW)) & (k_offs < kv_seq_len)
+        kv_valid = ((kv_block_start + tl.arange(0, BLOCK_N)) < kv_seq_len)[None, :]
+        mask = gen_mask_causal_with_window(
+            causal_mask_ptr, causal_mask_m_size, causal_mask_n_size,
+            BLOCK_M, BLOCK_N, q_pos, kv_block_start,
+            TMPL_GW, LOCAL_WINDOW, q_seq_len, kv_seq_len,
+        ) & kv_valid
         cur_k = tl.make_block_ptr(
             base=k_ptr + kv_start * stride_kt + hkv * stride_kh,
             shape=(kv_seq_len, HEAD_DIM), strides=(stride_kt, stride_kd),
@@ -275,8 +328,12 @@ def _m13_exec_fwd_task(
 
     for kv_col in range(f_end, loc_end):
         kv_block_start = kv_col * BLOCK_N
-        k_offs = (kv_block_start + tl.arange(0, BLOCK_N))[None, :]
-        mask = ((q_pos_offs >= k_offs) & (q_pos_offs <= k_offs + LOCAL_WINDOW)) & (k_offs < kv_seq_len)
+        kv_valid = ((kv_block_start + tl.arange(0, BLOCK_N)) < kv_seq_len)[None, :]
+        mask = gen_mask_causal_with_window(
+            causal_mask_ptr, causal_mask_m_size, causal_mask_n_size,
+            BLOCK_M, BLOCK_N, q_pos, kv_block_start,
+            TMPL_GW, LOCAL_WINDOW, q_seq_len, kv_seq_len,
+        ) & kv_valid
         cur_k = tl.make_block_ptr(
             base=k_ptr + kv_start * stride_kt + hkv * stride_kh,
             shape=(kv_seq_len, HEAD_DIM), strides=(stride_kt, stride_kd),
@@ -312,6 +369,7 @@ def _m13_exec_fwd_task(
 @triton.jit
 def _m13_exec_dq_task(
     dq_ptr, do_ptr, delta_ptr, lse_ptr, q_ptr, k_ptr, v_ptr,
+    causal_mask_ptr, causal_mask_m_size: tl.constexpr, causal_mask_n_size: tl.constexpr, sink_band_ptr,
     q_start, kv_start, q_seq_len, kv_seq_len, kv_computed_len,
     hq, hkv, q_row, scale,
     stride_dqt, stride_dqh, stride_dqd,
@@ -332,6 +390,7 @@ def _m13_exec_dq_task(
     q_block_start = q_row * BLOCK_M
     q_block_len = min(BLOCK_M, q_seq_len - q_block_start)
     q_pos = q_block_start + kv_computed_len
+    TMPL_GW: tl.constexpr = GLOBAL_WINDOW if SINK_MODE == 1 else 0
 
     cur_q_block_ptr = tl.make_block_ptr(
         base=q_ptr + q_start * stride_qt + hq * stride_qh,
@@ -352,7 +411,6 @@ def _m13_exec_dq_task(
     cur_lse = tl.load(lse_i_ptr + q_offs * stride_lse_t, mask=q_offs < q_seq_len, other=0.0)
     dq = tl.zeros((BLOCK_M, HEAD_DIM), dtype=tl.float32)
 
-    q_pos_offs = (q_pos + tl.arange(0, BLOCK_M))[:, None]
     num_total_blocks = tl.cdiv(q_pos + q_block_len, BLOCK_N)
     k_act_beg = max(q_pos - LOCAL_WINDOW, 0) // BLOCK_N
     k_act_end = num_total_blocks
@@ -362,8 +420,8 @@ def _m13_exec_dq_task(
             gw_sink_chunks = min(tl.cdiv(GLOBAL_WINDOW, BLOCK_N_SINK), tl.cdiv(q_pos + q_block_len, BLOCK_N_SINK))
             for sj in range(0, gw_sink_chunks):
                 sk_start = sj * BLOCK_N_SINK
-                sk_offs = (sk_start + tl.arange(0, BLOCK_N_SINK))[None, :]
-                s_mask = (q_pos_offs >= sk_offs) & (sk_offs < min(GLOBAL_WINDOW, kv_seq_len))
+                sk_valid = ((sk_start + tl.arange(0, BLOCK_N_SINK)) < min(GLOBAL_WINDOW, kv_seq_len))[None, :]
+                s_mask = _load_narrow_sink_band(sink_band_ptr, q_pos, sk_start, BLOCK_M, BLOCK_N_SINK) & sk_valid
                 cur_sk_ptr = tl.make_block_ptr(
                     base=k_ptr + kv_start * stride_kt + hkv * stride_kh,
                     shape=(kv_seq_len, HEAD_DIM), strides=(stride_kt, stride_kd),
@@ -381,9 +439,11 @@ def _m13_exec_dq_task(
 
             if k_act_beg == 0:
                 k_offs0 = tl.arange(0, BLOCK_N)[None, :]
-                loc0_mask = ((q_pos_offs >= k_offs0) & (q_pos_offs <= k_offs0 + LOCAL_WINDOW)) & (
-                    (k_offs0 >= GLOBAL_WINDOW) & (k_offs0 < kv_seq_len)
+                loc0_band = gen_mask_causal_with_window(
+                    causal_mask_ptr, causal_mask_m_size, causal_mask_n_size,
+                    BLOCK_M, BLOCK_N, q_pos, 0, TMPL_GW, LOCAL_WINDOW, q_seq_len, kv_seq_len,
                 )
+                loc0_mask = loc0_band & ((k_offs0 >= GLOBAL_WINDOW) & (k_offs0 < kv_seq_len))
                 cur_k0 = tl.make_block_ptr(
                     base=k_ptr + kv_start * stride_kt + hkv * stride_kh,
                     shape=(kv_seq_len, HEAD_DIM), strides=(stride_kt, stride_kd),
@@ -403,9 +463,12 @@ def _m13_exec_dq_task(
             gw_end = min(tl.cdiv(GLOBAL_WINDOW, BLOCK_N), num_total_blocks)
             for kv_col in range(0, gw_end):
                 kv_block_start = kv_col * BLOCK_N
-                k_offs = (kv_block_start + tl.arange(0, BLOCK_N))[None, :]
-                in_band = (q_pos_offs <= k_offs + LOCAL_WINDOW) | (k_offs < GLOBAL_WINDOW)
-                mask = (q_pos_offs >= k_offs) & (in_band & (k_offs < kv_seq_len))
+                kv_valid = ((kv_block_start + tl.arange(0, BLOCK_N)) < kv_seq_len)[None, :]
+                mask = gen_mask_causal_with_window(
+                    causal_mask_ptr, causal_mask_m_size, causal_mask_n_size,
+                    BLOCK_M, BLOCK_N, q_pos, kv_block_start,
+                    TMPL_GW, LOCAL_WINDOW, q_seq_len, kv_seq_len,
+                ) & kv_valid
                 cur_k = tl.make_block_ptr(
                     base=k_ptr + kv_start * stride_kt + hkv * stride_kh,
                     shape=(kv_seq_len, HEAD_DIM), strides=(stride_kt, stride_kd),
@@ -431,8 +494,12 @@ def _m13_exec_dq_task(
 
     for kv_col in range(loc_beg, f_beg):
         kv_block_start = kv_col * BLOCK_N
-        k_offs = (kv_block_start + tl.arange(0, BLOCK_N))[None, :]
-        mask = ((q_pos_offs >= k_offs) & (q_pos_offs <= k_offs + LOCAL_WINDOW)) & (k_offs < kv_seq_len)
+        kv_valid = ((kv_block_start + tl.arange(0, BLOCK_N)) < kv_seq_len)[None, :]
+        mask = gen_mask_causal_with_window(
+            causal_mask_ptr, causal_mask_m_size, causal_mask_n_size,
+            BLOCK_M, BLOCK_N, q_pos, kv_block_start,
+            TMPL_GW, LOCAL_WINDOW, q_seq_len, kv_seq_len,
+        ) & kv_valid
         cur_k = tl.make_block_ptr(
             base=k_ptr + kv_start * stride_kt + hkv * stride_kh,
             shape=(kv_seq_len, HEAD_DIM), strides=(stride_kt, stride_kd),
@@ -465,8 +532,12 @@ def _m13_exec_dq_task(
 
     for kv_col in range(f_end, loc_end):
         kv_block_start = kv_col * BLOCK_N
-        k_offs = (kv_block_start + tl.arange(0, BLOCK_N))[None, :]
-        mask = ((q_pos_offs >= k_offs) & (q_pos_offs <= k_offs + LOCAL_WINDOW)) & (k_offs < kv_seq_len)
+        kv_valid = ((kv_block_start + tl.arange(0, BLOCK_N)) < kv_seq_len)[None, :]
+        mask = gen_mask_causal_with_window(
+            causal_mask_ptr, causal_mask_m_size, causal_mask_n_size,
+            BLOCK_M, BLOCK_N, q_pos, kv_block_start,
+            TMPL_GW, LOCAL_WINDOW, q_seq_len, kv_seq_len,
+        ) & kv_valid
         cur_k = tl.make_block_ptr(
             base=k_ptr + kv_start * stride_kt + hkv * stride_kh,
             shape=(kv_seq_len, HEAD_DIM), strides=(stride_kt, stride_kd),
@@ -493,6 +564,7 @@ def _m13_exec_dq_task(
 def _m13_exec_dkdv_local_128(
     dk_ptr, dv_ptr, partial_dk_ptr, partial_dv_ptr,
     do_ptr, delta_ptr, lse_ptr, q_ptr, k_ptr, v_ptr,
+    causal_mask_ptr, causal_mask_m_size: tl.constexpr, causal_mask_n_size: tl.constexpr,
     b_id, q_start, kv_start, q_seq_len, kv_seq_len, kv_computed_len,
     hkv, kv_col,
     p_top_beg, p_top_end, f_beg, f_end, p_bot_beg, p_bot_end,
@@ -509,182 +581,163 @@ def _m13_exec_dkdv_local_128(
     stride_qt, stride_qh, stride_qd,
     stride_kt, stride_kh, stride_kd,
     stride_vt, stride_vh, stride_vd,
-    GLOBAL_WINDOW: tl.constexpr, LOCAL_WINDOW: tl.constexpr,
+    GLOBAL_WINDOW: tl.constexpr, LOCAL_WINDOW: tl.constexpr, SINK_MODE: tl.constexpr,
     NUM_Q_HEADS: tl.constexpr, NUM_KV_HEADS: tl.constexpr,
     GQA_INTERLEAVE: tl.constexpr, HEAD_DIM: tl.constexpr, BLOCK_D: tl.constexpr,
     BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr,
     HAS_PARTIAL_WS: tl.constexpr, USE_TILE_MIX_HINT: tl.constexpr,
 ):
     """Unified 5-tuple dK/dV 128x128 body: (hkv, kv_col, p_top/p_bot, f_mid, out_mode/slot)."""
+    TMPL_GW: tl.constexpr = GLOBAL_WINDOW if SINK_MODE == 1 else 0
     kv_block_start = kv_col * BLOCK_N
-    kv_block_end = min(kv_block_start + BLOCK_N, kv_seq_len)
-    if kv_block_end > kv_block_start:
-        cur_k_block = tl.load(
-            tl.make_block_ptr(
-                base=k_ptr + kv_start * stride_kt + hkv * stride_kh,
-                shape=(kv_seq_len, HEAD_DIM), strides=(stride_kt, stride_kd),
-                offsets=(kv_block_start.to(tl.int32), 0), block_shape=(BLOCK_N, BLOCK_D), order=(1, 0),
-            ),
-            boundary_check=(0, 1), padding_option="zero",
-        )
-        cur_v_block = tl.load(
-            tl.make_block_ptr(
-                base=v_ptr + kv_start * stride_vt + hkv * stride_vh,
-                shape=(kv_seq_len, HEAD_DIM), strides=(stride_vt, stride_vd),
-                offsets=(kv_block_start.to(tl.int32), 0), block_shape=(BLOCK_N, BLOCK_D), order=(1, 0),
-            ),
-            boundary_check=(0, 1), padding_option="zero",
-        )
+    cur_k_block = tl.load(
+        tl.make_block_ptr(
+            base=k_ptr + kv_start * stride_kt + hkv * stride_kh,
+            shape=(kv_seq_len, HEAD_DIM), strides=(stride_kt, stride_kd),
+            offsets=(kv_block_start.to(tl.int32), 0), block_shape=(BLOCK_N, BLOCK_D), order=(1, 0),
+        ),
+        boundary_check=(0, 1), padding_option="zero",
+    )
+    cur_v_block = tl.load(
+        tl.make_block_ptr(
+            base=v_ptr + kv_start * stride_vt + hkv * stride_vh,
+            shape=(kv_seq_len, HEAD_DIM), strides=(stride_vt, stride_vd),
+            offsets=(kv_block_start.to(tl.int32), 0), block_shape=(BLOCK_N, BLOCK_D), order=(1, 0),
+        ),
+        boundary_check=(0, 1), padding_option="zero",
+    )
 
-        dk = tl.zeros((BLOCK_N, HEAD_DIM), dtype=tl.float32)
-        dv = tl.zeros((BLOCK_N, HEAD_DIM), dtype=tl.float32)
-        k_offs = (kv_block_start + tl.arange(0, BLOCK_N))[None, :]
-        kv_valid = k_offs < kv_seq_len
+    dk = tl.zeros((BLOCK_N, HEAD_DIM), dtype=tl.float32)
+    dv = tl.zeros((BLOCK_N, HEAD_DIM), dtype=tl.float32)
 
-        # Hoisted 1D sink column mask for S1 pure-sink Q-slices (q_block >= q_loc_end)
-        if IS_GW_COL:
-            sink_col_mask = (k_offs < GLOBAL_WINDOW) & kv_valid
-            sink_2d_mask = tl.broadcast_to(sink_col_mask, (BLOCK_M, BLOCK_N))
+    for q_head_rpt in range(NUM_Q_HEADS // NUM_KV_HEADS):
+        if GQA_INTERLEAVE:
+            q_head_id = NUM_KV_HEADS * q_head_rpt + hkv
+        else:
+            q_head_id = q_head_rpt + hkv * (NUM_Q_HEADS // NUM_KV_HEADS)
 
-        for q_head_rpt in range(NUM_Q_HEADS // NUM_KV_HEADS):
-            if GQA_INTERLEAVE:
-                q_head_id = NUM_KV_HEADS * q_head_rpt + hkv
+        lse_i_ptr = lse_ptr + q_head_id * stride_lse_h + q_start * stride_lse_t
+        delta_i_ptr = delta_ptr + q_head_id * stride_delta_h + q_start * stride_delta_t
+
+        # Segment 1: p_top (mask-out prebuilt 16 KiB bool template + 1D valid/exclude checks)
+        for q_block_id in range(p_top_beg, p_top_end):
+            q_block_start = q_block_id * BLOCK_M
+            q_offs = q_block_start + tl.arange(0, BLOCK_M)
+            q_pos = q_block_start + kv_computed_len
+            band_mask = gen_mask_causal_with_window(
+                causal_mask_ptr, causal_mask_m_size, causal_mask_n_size,
+                BLOCK_M, BLOCK_N, q_pos, kv_block_start,
+                TMPL_GW, LOCAL_WINDOW, q_seq_len, kv_seq_len,
+            )
+            q_valid = (q_offs < q_seq_len)[:, None]
+            k_offs = (kv_block_start + tl.arange(0, BLOCK_N))[None, :]
+            if EXCLUDE_SINK_BAND:
+                col_ok = (k_offs >= GLOBAL_WINDOW) & (k_offs < kv_seq_len)
             else:
-                q_head_id = q_head_rpt + hkv * (NUM_Q_HEADS // NUM_KV_HEADS)
+                col_ok = k_offs < kv_seq_len
+            mask = (band_mask & q_valid) & col_ok
+            cur_q = tl.make_block_ptr(
+                base=q_ptr + q_start * stride_qt + q_head_id * stride_qh,
+                shape=(q_seq_len, HEAD_DIM), strides=(stride_qt, stride_qd),
+                offsets=(q_block_start.to(tl.int32), 0), block_shape=(BLOCK_M, BLOCK_D), order=(1, 0),
+            )
+            cur_do = tl.make_block_ptr(
+                base=do_ptr + q_start * stride_dot + q_head_id * stride_doh,
+                shape=(q_seq_len, HEAD_DIM), strides=(stride_dot, stride_dod),
+                offsets=(q_block_start.to(tl.int32), 0), block_shape=(BLOCK_M, BLOCK_D), order=(1, 0),
+            )
+            cur_delta = tl.load(delta_i_ptr + q_offs * stride_delta_t, mask=q_offs < q_seq_len, other=0.0)
+            cur_lse = tl.load(lse_i_ptr + q_offs * stride_lse_t, mask=q_offs < q_seq_len, other=0.0)
+            dk, dv = _m13_bwd_dkdv_block(
+                dk, dv, cur_delta, cur_lse, cur_q, cur_do,
+                cur_k_block, cur_v_block, mask, scale, USE_TILE_MIX_HINT,
+            )
 
-            lse_i_ptr = lse_ptr + q_head_id * stride_lse_h + q_start * stride_lse_t
-            delta_i_ptr = delta_ptr + q_head_id * stride_delta_h + q_start * stride_delta_t
-
-            # Segment 1: p_top (top diagonal, or S1 local+sink overlap)
-            for q_block_id in range(p_top_beg, p_top_end):
-                q_block_start = q_block_id * BLOCK_M
-                q_offs = q_block_start + tl.arange(0, BLOCK_M)
-                q_pos_offs = (q_offs + kv_computed_len)[:, None]
-                q_valid = q_offs[:, None] < q_seq_len
-                if IS_GW_COL:
-                    band = (q_pos_offs <= k_offs + LOCAL_WINDOW) | (k_offs < GLOBAL_WINDOW)
-                    mask = (q_pos_offs >= k_offs) & (band & (q_valid & kv_valid))
-                elif EXCLUDE_SINK_BAND:
-                    in_loc = (q_pos_offs >= k_offs) & (q_pos_offs <= k_offs + LOCAL_WINDOW)
-                    col_ok = (k_offs >= GLOBAL_WINDOW) & kv_valid
-                    mask = in_loc & (q_valid & col_ok)
-                else:
-                    mask = ((q_pos_offs >= k_offs) & (q_pos_offs <= k_offs + LOCAL_WINDOW)) & (q_valid & kv_valid)
-                cur_q = tl.make_block_ptr(
-                    base=q_ptr + q_start * stride_qt + q_head_id * stride_qh,
-                    shape=(q_seq_len, HEAD_DIM), strides=(stride_qt, stride_qd),
-                    offsets=(q_block_start.to(tl.int32), 0), block_shape=(BLOCK_M, BLOCK_D), order=(1, 0),
-                )
-                cur_do = tl.make_block_ptr(
-                    base=do_ptr + q_start * stride_dot + q_head_id * stride_doh,
-                    shape=(q_seq_len, HEAD_DIM), strides=(stride_dot, stride_dod),
-                    offsets=(q_block_start.to(tl.int32), 0), block_shape=(BLOCK_M, BLOCK_D), order=(1, 0),
-                )
-                cur_delta = tl.load(delta_i_ptr + q_offs * stride_delta_t, mask=q_offs < q_seq_len, other=0.0)
-                cur_lse = tl.load(lse_i_ptr + q_offs * stride_lse_t, mask=q_offs < q_seq_len, other=0.0)
+        # Segment 2: full interior (mask=True for local, or hoisted 1D sink mask for S1 pure-sink slices)
+        for q_block_id in range(f_beg, f_end):
+            q_block_start = q_block_id * BLOCK_M
+            q_offs = q_block_start + tl.arange(0, BLOCK_M)
+            cur_q = tl.make_block_ptr(
+                base=q_ptr + q_start * stride_qt + q_head_id * stride_qh,
+                shape=(q_seq_len, HEAD_DIM), strides=(stride_qt, stride_qd),
+                offsets=(q_block_start.to(tl.int32), 0), block_shape=(BLOCK_M, BLOCK_D), order=(1, 0),
+            )
+            cur_do = tl.make_block_ptr(
+                base=do_ptr + q_start * stride_dot + q_head_id * stride_doh,
+                shape=(q_seq_len, HEAD_DIM), strides=(stride_dot, stride_dod),
+                offsets=(q_block_start.to(tl.int32), 0), block_shape=(BLOCK_M, BLOCK_D), order=(1, 0),
+            )
+            cur_delta = tl.load(delta_i_ptr + q_offs * stride_delta_t, mask=q_offs < q_seq_len, other=0.0)
+            cur_lse = tl.load(lse_i_ptr + q_offs * stride_lse_t, mask=q_offs < q_seq_len, other=0.0)
+            if IS_GW_COL:
+                k_offs = (kv_block_start + tl.arange(0, BLOCK_N))[None, :]
+                sink_2d_mask = tl.broadcast_to((k_offs < GLOBAL_WINDOW) & (k_offs < kv_seq_len), (BLOCK_M, BLOCK_N))
                 dk, dv = _m13_bwd_dkdv_block(
                     dk, dv, cur_delta, cur_lse, cur_q, cur_do,
-                    cur_k_block, cur_v_block, mask, scale, USE_TILE_MIX_HINT,
-                )
-
-            # Segment 2: full interior (mask=True for local, or hoisted 1D sink mask for S1 pure-sink slices)
-            for q_block_id in range(f_beg, f_end):
-                q_block_start = q_block_id * BLOCK_M
-                q_offs = q_block_start + tl.arange(0, BLOCK_M)
-                cur_q = tl.make_block_ptr(
-                    base=q_ptr + q_start * stride_qt + q_head_id * stride_qh,
-                    shape=(q_seq_len, HEAD_DIM), strides=(stride_qt, stride_qd),
-                    offsets=(q_block_start.to(tl.int32), 0), block_shape=(BLOCK_M, BLOCK_D), order=(1, 0),
-                )
-                cur_do = tl.make_block_ptr(
-                    base=do_ptr + q_start * stride_dot + q_head_id * stride_doh,
-                    shape=(q_seq_len, HEAD_DIM), strides=(stride_dot, stride_dod),
-                    offsets=(q_block_start.to(tl.int32), 0), block_shape=(BLOCK_M, BLOCK_D), order=(1, 0),
-                )
-                cur_delta = tl.load(delta_i_ptr + q_offs * stride_delta_t, mask=q_offs < q_seq_len, other=0.0)
-                cur_lse = tl.load(lse_i_ptr + q_offs * stride_lse_t, mask=q_offs < q_seq_len, other=0.0)
-                if IS_GW_COL:
-                    dk, dv = _m13_bwd_dkdv_block(
-                        dk, dv, cur_delta, cur_lse, cur_q, cur_do,
-                        cur_k_block, cur_v_block, sink_2d_mask, scale, USE_TILE_MIX_HINT,
-                    )
-                else:
-                    dk, dv = _m13_bwd_dkdv_block(
-                        dk, dv, cur_delta, cur_lse, cur_q, cur_do,
-                        cur_k_block, cur_v_block, True, scale, USE_TILE_MIX_HINT,
-                    )
-
-            # Segment 3: p_bot (bottom anti-diag / OOB Q/KV tail)
-            for q_block_id in range(p_bot_beg, p_bot_end):
-                q_block_start = q_block_id * BLOCK_M
-                q_offs = q_block_start + tl.arange(0, BLOCK_M)
-                q_pos_offs = (q_offs + kv_computed_len)[:, None]
-                q_valid = q_offs[:, None] < q_seq_len
-                if IS_GW_COL:
-                    band = (q_pos_offs <= k_offs + LOCAL_WINDOW) | (k_offs < GLOBAL_WINDOW)
-                    mask = (q_pos_offs >= k_offs) & (band & (q_valid & kv_valid))
-                elif EXCLUDE_SINK_BAND:
-                    in_loc = (q_pos_offs >= k_offs) & (q_pos_offs <= k_offs + LOCAL_WINDOW)
-                    col_ok = (k_offs >= GLOBAL_WINDOW) & kv_valid
-                    mask = in_loc & (q_valid & col_ok)
-                else:
-                    mask = ((q_pos_offs >= k_offs) & (q_pos_offs <= k_offs + LOCAL_WINDOW)) & (q_valid & kv_valid)
-                cur_q = tl.make_block_ptr(
-                    base=q_ptr + q_start * stride_qt + q_head_id * stride_qh,
-                    shape=(q_seq_len, HEAD_DIM), strides=(stride_qt, stride_qd),
-                    offsets=(q_block_start.to(tl.int32), 0), block_shape=(BLOCK_M, BLOCK_D), order=(1, 0),
-                )
-                cur_do = tl.make_block_ptr(
-                    base=do_ptr + q_start * stride_dot + q_head_id * stride_doh,
-                    shape=(q_seq_len, HEAD_DIM), strides=(stride_dot, stride_dod),
-                    offsets=(q_block_start.to(tl.int32), 0), block_shape=(BLOCK_M, BLOCK_D), order=(1, 0),
-                )
-                cur_delta = tl.load(delta_i_ptr + q_offs * stride_delta_t, mask=q_offs < q_seq_len, other=0.0)
-                cur_lse = tl.load(lse_i_ptr + q_offs * stride_lse_t, mask=q_offs < q_seq_len, other=0.0)
-                dk, dv = _m13_bwd_dkdv_block(
-                    dk, dv, cur_delta, cur_lse, cur_q, cur_do,
-                    cur_k_block, cur_v_block, mask, scale, USE_TILE_MIX_HINT,
-                )
-
-        tl.extra.cann.extension.compile_hint(dv, "matmul_at_least_once")
-        tl.extra.cann.extension.compile_hint(dk, "matmul_at_least_once")
-
-        if HAS_PARTIAL_WS:
-            if out_mode == 1:
-                ws_off = b_id * stride_p_b + hkv * stride_p_h + out_slot * stride_p_s
-                tl.store(
-                    tl.make_block_ptr(
-                        base=partial_dv_ptr + ws_off, shape=(BLOCK_N, HEAD_DIM),
-                        strides=(stride_p_n, stride_p_d), offsets=(0, 0),
-                        block_shape=(BLOCK_N, BLOCK_D), order=(1, 0),
-                    ),
-                    dv, boundary_check=(0, 1),
-                )
-                tl.store(
-                    tl.make_block_ptr(
-                        base=partial_dk_ptr + ws_off, shape=(BLOCK_N, HEAD_DIM),
-                        strides=(stride_p_n, stride_p_d), offsets=(0, 0),
-                        block_shape=(BLOCK_N, BLOCK_D), order=(1, 0),
-                    ),
-                    dk, boundary_check=(0, 1),
+                    cur_k_block, cur_v_block, sink_2d_mask, scale, USE_TILE_MIX_HINT,
                 )
             else:
-                tl.store(
-                    tl.make_block_ptr(
-                        base=dv_ptr + kv_start * stride_dvt + hkv * stride_dvh,
-                        shape=(kv_seq_len, HEAD_DIM), strides=(stride_dvt, stride_dvd),
-                        offsets=(kv_block_start.to(tl.int32), 0), block_shape=(BLOCK_N, BLOCK_D), order=(1, 0),
-                    ),
-                    dv.to(dv_ptr.type.element_ty), boundary_check=(0, 1),
+                dk, dv = _m13_bwd_dkdv_block(
+                    dk, dv, cur_delta, cur_lse, cur_q, cur_do,
+                    cur_k_block, cur_v_block, True, scale, USE_TILE_MIX_HINT,
                 )
-                tl.store(
-                    tl.make_block_ptr(
-                        base=dk_ptr + kv_start * stride_dkt + hkv * stride_dkh,
-                        shape=(kv_seq_len, HEAD_DIM), strides=(stride_dkt, stride_dkd),
-                        offsets=(kv_block_start.to(tl.int32), 0), block_shape=(BLOCK_N, BLOCK_D), order=(1, 0),
-                    ),
-                    dk.to(dk_ptr.type.element_ty), boundary_check=(0, 1),
-                )
+
+        # Segment 3: p_bot (bottom anti-diag / OOB Q/KV tail via mask-out bool template)
+        for q_block_id in range(p_bot_beg, p_bot_end):
+            q_block_start = q_block_id * BLOCK_M
+            q_offs = q_block_start + tl.arange(0, BLOCK_M)
+            q_pos = q_block_start + kv_computed_len
+            band_mask = gen_mask_causal_with_window(
+                causal_mask_ptr, causal_mask_m_size, causal_mask_n_size,
+                BLOCK_M, BLOCK_N, q_pos, kv_block_start,
+                TMPL_GW, LOCAL_WINDOW, q_seq_len, kv_seq_len,
+            )
+            q_valid = (q_offs < q_seq_len)[:, None]
+            k_offs = (kv_block_start + tl.arange(0, BLOCK_N))[None, :]
+            if EXCLUDE_SINK_BAND:
+                col_ok = (k_offs >= GLOBAL_WINDOW) & (k_offs < kv_seq_len)
+            else:
+                col_ok = k_offs < kv_seq_len
+            mask = (band_mask & q_valid) & col_ok
+            cur_q = tl.make_block_ptr(
+                base=q_ptr + q_start * stride_qt + q_head_id * stride_qh,
+                shape=(q_seq_len, HEAD_DIM), strides=(stride_qt, stride_qd),
+                offsets=(q_block_start.to(tl.int32), 0), block_shape=(BLOCK_M, BLOCK_D), order=(1, 0),
+            )
+            cur_do = tl.make_block_ptr(
+                base=do_ptr + q_start * stride_dot + q_head_id * stride_doh,
+                shape=(q_seq_len, HEAD_DIM), strides=(stride_dot, stride_dod),
+                offsets=(q_block_start.to(tl.int32), 0), block_shape=(BLOCK_M, BLOCK_D), order=(1, 0),
+            )
+            cur_delta = tl.load(delta_i_ptr + q_offs * stride_delta_t, mask=q_offs < q_seq_len, other=0.0)
+            cur_lse = tl.load(lse_i_ptr + q_offs * stride_lse_t, mask=q_offs < q_seq_len, other=0.0)
+            dk, dv = _m13_bwd_dkdv_block(
+                dk, dv, cur_delta, cur_lse, cur_q, cur_do,
+                cur_k_block, cur_v_block, mask, scale, USE_TILE_MIX_HINT,
+            )
+
+    tl.extra.cann.extension.compile_hint(dv, "matmul_at_least_once")
+    tl.extra.cann.extension.compile_hint(dk, "matmul_at_least_once")
+
+    if HAS_PARTIAL_WS:
+        if out_mode == 1:
+            ws_off = b_id * stride_p_b + hkv * stride_p_h + out_slot * stride_p_s
+            tl.store(
+                tl.make_block_ptr(
+                    base=partial_dv_ptr + ws_off, shape=(BLOCK_N, HEAD_DIM),
+                    strides=(stride_p_n, stride_p_d), offsets=(0, 0),
+                    block_shape=(BLOCK_N, BLOCK_D), order=(1, 0),
+                ),
+                dv, boundary_check=(0, 1),
+            )
+            tl.store(
+                tl.make_block_ptr(
+                    base=partial_dk_ptr + ws_off, shape=(BLOCK_N, HEAD_DIM),
+                    strides=(stride_p_n, stride_p_d), offsets=(0, 0),
+                    block_shape=(BLOCK_N, BLOCK_D), order=(1, 0),
+                ),
+                dk, boundary_check=(0, 1),
+            )
         else:
             tl.store(
                 tl.make_block_ptr(
@@ -702,12 +755,29 @@ def _m13_exec_dkdv_local_128(
                 ),
                 dk.to(dk_ptr.type.element_ty), boundary_check=(0, 1),
             )
+    else:
+        tl.store(
+            tl.make_block_ptr(
+                base=dv_ptr + kv_start * stride_dvt + hkv * stride_dvh,
+                shape=(kv_seq_len, HEAD_DIM), strides=(stride_dvt, stride_dvd),
+                offsets=(kv_block_start.to(tl.int32), 0), block_shape=(BLOCK_N, BLOCK_D), order=(1, 0),
+            ),
+            dv.to(dv_ptr.type.element_ty), boundary_check=(0, 1),
+        )
+        tl.store(
+            tl.make_block_ptr(
+                base=dk_ptr + kv_start * stride_dkt + hkv * stride_dkh,
+                shape=(kv_seq_len, HEAD_DIM), strides=(stride_dkt, stride_dkd),
+                offsets=(kv_block_start.to(tl.int32), 0), block_shape=(BLOCK_N, BLOCK_D), order=(1, 0),
+            ),
+            dk.to(dk_ptr.type.element_ty), boundary_check=(0, 1),
+        )
 
 
 @triton.jit
 def _m13_exec_dkdv_narrow_sink(
     sink_dk_ptr, sink_dv_ptr,
-    do_ptr, delta_ptr, lse_ptr, q_ptr, k_ptr, v_ptr,
+    do_ptr, delta_ptr, lse_ptr, q_ptr, k_ptr, v_ptr, sink_band_ptr,
     b_id, q_start, kv_start, q_seq_len, kv_seq_len, kv_computed_len,
     hkv, sink_col, q_slice_beg, q_slice_end, out_slot,
     scale,
@@ -746,8 +816,7 @@ def _m13_exec_dkdv_narrow_sink(
 
         dk = tl.zeros((BLOCK_N_SINK, HEAD_DIM), dtype=tl.float32)
         dv = tl.zeros((BLOCK_N_SINK, HEAD_DIM), dtype=tl.float32)
-        sk_offs = (sk_start + tl.arange(0, BLOCK_N_SINK))[None, :]
-        sk_valid = sk_offs < min(GLOBAL_WINDOW, kv_seq_len)
+        sk_valid = ((sk_start + tl.arange(0, BLOCK_N_SINK)) < min(GLOBAL_WINDOW, kv_seq_len))[None, :]
 
         # Partition [q_slice_beg, q_slice_end) into (p_top, f_mid, p_bot)
         full_q_floor = min(sk_start + BLOCK_N_SINK, GLOBAL_WINDOW) - 1 - kv_computed_len
@@ -771,8 +840,10 @@ def _m13_exec_dkdv_narrow_sink(
             for q_block_id in range(p_top_beg, p_top_end):
                 q_block_start = q_block_id * BLOCK_M
                 q_offs = q_block_start + tl.arange(0, BLOCK_M)
-                q_pos_offs = (q_offs + kv_computed_len)[:, None]
-                mask = (q_pos_offs >= sk_offs) & ((q_offs[:, None] < q_seq_len) & sk_valid)
+                band_mask = _load_narrow_sink_band(
+                    sink_band_ptr, q_block_start + kv_computed_len, sk_start, BLOCK_M, BLOCK_N_SINK
+                )
+                mask = (band_mask & (q_offs[:, None] < q_seq_len)) & sk_valid
                 cur_q = tl.make_block_ptr(
                     base=q_ptr + q_start * stride_qt + q_head_id * stride_qh,
                     shape=(q_seq_len, HEAD_DIM), strides=(stride_qt, stride_qd),
@@ -816,8 +887,10 @@ def _m13_exec_dkdv_narrow_sink(
             for q_block_id in range(p_bot_beg, p_bot_end):
                 q_block_start = q_block_id * BLOCK_M
                 q_offs = q_block_start + tl.arange(0, BLOCK_M)
-                q_pos_offs = (q_offs + kv_computed_len)[:, None]
-                mask = (q_pos_offs >= sk_offs) & ((q_offs[:, None] < q_seq_len) & sk_valid)
+                band_mask = _load_narrow_sink_band(
+                    sink_band_ptr, q_block_start + kv_computed_len, sk_start, BLOCK_M, BLOCK_N_SINK
+                )
+                mask = (band_mask & (q_offs[:, None] < q_seq_len)) & sk_valid
                 cur_q = tl.make_block_ptr(
                     base=q_ptr + q_start * stride_qt + q_head_id * stride_qh,
                     shape=(q_seq_len, HEAD_DIM), strides=(stride_qt, stride_qd),
@@ -860,6 +933,7 @@ def _m13_exec_dkdv_narrow_sink(
 @triton.jit
 def _swa_m13_fwd_body(
     o_ptr, o_f32_ptr, lse_ptr, q_ptr, k_ptr, v_ptr,
+    causal_mask_ptr, causal_mask_m_size: tl.constexpr, causal_mask_n_size: tl.constexpr, sink_band_ptr,
     bsz, cu_q_lens_ptr, cu_total_seq_lens_ptr, scale,
     stride_ot, stride_oh, stride_od,
     stride_ot_f32, stride_oh_f32, stride_od_f32,
@@ -922,6 +996,7 @@ def _swa_m13_fwd_body(
 
                 _m13_exec_fwd_task(
                     o_ptr, o_f32_ptr, lse_ptr, q_ptr, k_ptr, v_ptr,
+                    causal_mask_ptr, causal_mask_m_size, causal_mask_n_size, sink_band_ptr,
                     q_start, kv_start, q_seq_len, kv_seq_len, kv_computed_len,
                     hq, hkv, q_row, scale,
                     stride_ot, stride_oh, stride_od,
@@ -939,6 +1014,7 @@ def _swa_m13_fwd_body(
 @triton.jit
 def _swa_m13_dq_body(
     dq_ptr, do_ptr, delta_ptr, lse_ptr, q_ptr, k_ptr, v_ptr,
+    causal_mask_ptr, causal_mask_m_size: tl.constexpr, causal_mask_n_size: tl.constexpr, sink_band_ptr,
     bsz, cu_q_lens_ptr, cu_total_seq_lens_ptr, scale,
     stride_dqt, stride_dqh, stride_dqd,
     stride_dot, stride_doh, stride_dod,
@@ -1002,6 +1078,7 @@ def _swa_m13_dq_body(
 
                 _m13_exec_dq_task(
                     dq_ptr, do_ptr, delta_ptr, lse_ptr, q_ptr, k_ptr, v_ptr,
+                    causal_mask_ptr, causal_mask_m_size, causal_mask_n_size, sink_band_ptr,
                     q_start, kv_start, q_seq_len, kv_seq_len, kv_computed_len,
                     hq, hkv, q_row, scale,
                     stride_dqt, stride_dqh, stride_dqd,
@@ -1021,6 +1098,7 @@ def _swa_m13_dq_body(
 def _swa_m13_dkdv_body(
     dk_ptr, dv_ptr, partial_dk_ptr, partial_dv_ptr,
     do_ptr, delta_ptr, lse_ptr, q_ptr, k_ptr, v_ptr,
+    causal_mask_ptr, causal_mask_m_size: tl.constexpr, causal_mask_n_size: tl.constexpr, sink_band_ptr,
     bsz, cu_q_lens_ptr, cu_total_seq_lens_ptr, scale,
     stride_dkt, stride_dkh, stride_dkd,
     stride_dvt, stride_dvh, stride_dvd,
@@ -1081,80 +1159,86 @@ def _swa_m13_dkdv_body(
 
                 w_start = die_task_cursor // die_cores
                 w_end = tl.cdiv(die_task_cursor + tasks_per_die, die_cores)
-                for w in range(w_start, w_end):
-                    slot_in_wave = tl.where(w % 2 == 0, core_local, die_cores - 1 - core_local)
-                    local_task_id = w * die_cores + slot_in_wave - die_task_cursor
-                    if local_task_id >= 0 and local_task_id < tasks_per_die:
-                        item_idx = local_task_id // h_die
-                        hkv = die_id * h_die + (local_task_id % h_die)
+                if q_seq_len > 0 and kv_seq_len > 0:
+                    for w in range(w_start, w_end):
+                        slot_in_wave = tl.where(w % 2 == 0, core_local, die_cores - 1 - core_local)
+                        local_task_id = w * die_cores + slot_in_wave - die_task_cursor
+                        if local_task_id >= 0 and local_task_id < tasks_per_die:
+                            item_idx = local_task_id // h_die
+                            hkv = die_id * h_die + (local_task_id % h_die)
 
-                        is_gw_item = tl.where(gw_first, item_idx < n_gw_items, item_idx >= n_loc_items)
-                        if is_gw_item:
-                            gw_item_idx = tl.where(gw_first, item_idx, item_idx - n_loc_items)
-                            kv_col = gw_item_idx // s_gw
-                            s_idx = gw_item_idx % s_gw
-                            k0 = kv_col * BLOCK_N
-                            k1 = min(k0 + BLOCK_N, kv_seq_len)
-                            q_act_beg = max(k0 - kv_computed_len, 0) // BLOCK_M
-                            q_act_end = num_q_chunks
-                            total_q = max(0, q_act_end - q_act_beg)
-                            base = total_q // s_gw
-                            rem = total_q % s_gw
-                            q_sl_beg = q_act_beg + s_idx * base + min(s_idx, rem)
-                            q_sl_end = q_sl_beg + base + tl.where(s_idx < rem, 1, 0)
+                            is_gw_item = tl.where(gw_first, item_idx < n_gw_items, item_idx >= n_loc_items)
+                            if is_gw_item:
+                                gw_item_idx = tl.where(gw_first, item_idx, item_idx - n_loc_items)
+                                kv_col = gw_item_idx // s_gw
+                                s_idx = gw_item_idx % s_gw
+                                k0 = kv_col * BLOCK_N
+                                k1 = min(k0 + BLOCK_N, kv_seq_len)
+                                q_act_beg = max(k0 - kv_computed_len, 0) // BLOCK_M
+                                q_act_end = num_q_chunks
+                                total_q = max(0, q_act_end - q_act_beg)
+                                base = total_q // s_gw
+                                rem = total_q % s_gw
+                                q_sl_beg = q_act_beg + s_idx * base + min(s_idx, rem)
+                                q_sl_end = q_sl_beg + base + tl.where(s_idx < rem, 1, 0)
 
-                            q_loc_end = min(tl.cdiv(max(k1 + LOCAL_WINDOW - kv_computed_len, 0), BLOCK_M), num_q_chunks)
-                            q_full_limit = q_seq_len // BLOCK_M
-                            b1 = min(q_sl_end, max(q_sl_beg, q_loc_end))
-                            b2 = min(q_sl_end, max(b1, q_full_limit))
-                            out_mode = 1 if (HAS_PARTIAL_WS and s_gw > 1) else 0
-                            out_slot = kv_col * s_gw + s_idx
+                                q_loc_end = min(tl.cdiv(max(k1 + LOCAL_WINDOW - kv_computed_len, 0), BLOCK_M), num_q_chunks)
+                                q_full_limit = q_seq_len // BLOCK_M
+                                b1 = min(q_sl_end, max(q_sl_beg, q_loc_end))
+                                b2 = min(q_sl_end, max(b1, q_full_limit))
+                                if HAS_PARTIAL_WS:
+                                    out_mode = tl.where(s_gw > 1, 1, 0)
+                                else:
+                                    out_mode = 0
+                                out_slot = kv_col * s_gw + s_idx
 
-                            _m13_exec_dkdv_local_128(
-                                dk_ptr, dv_ptr, partial_dk_ptr, partial_dv_ptr,
-                                do_ptr, delta_ptr, lse_ptr, q_ptr, k_ptr, v_ptr,
-                                b_id, q_start, kv_start, q_seq_len, kv_seq_len, kv_computed_len,
-                                hkv, kv_col, q_sl_beg, b1, b1, b2, b2, q_sl_end,
-                                out_mode, out_slot, True, False, scale,
-                                stride_dkt, stride_dkh, stride_dkd, stride_dvt, stride_dvh, stride_dvd,
-                                stride_p_b, stride_p_h, stride_p_s, stride_p_n, stride_p_d,
-                                stride_dot, stride_doh, stride_dod, stride_delta_h, stride_delta_t,
-                                stride_lse_h, stride_lse_t, stride_qt, stride_qh, stride_qd,
-                                stride_kt, stride_kh, stride_kd, stride_vt, stride_vh, stride_vd,
-                                GLOBAL_WINDOW, LOCAL_WINDOW, NUM_Q_HEADS, NUM_KV_HEADS, GQA_INTERLEAVE,
-                                HEAD_DIM, BLOCK_D, BLOCK_M, BLOCK_N, HAS_PARTIAL_WS, USE_TILE_MIX_HINT,
-                            )
-                        else:
-                            loc_idx = tl.where(gw_first, item_idx - n_gw_items, item_idx)
-                            kv_col = gw_kv_chunks + loc_idx
-                            k0 = kv_col * BLOCK_N
-                            k1 = min(k0 + BLOCK_N, kv_seq_len)
-                            klen = k1 - k0
-                            q_act_beg = max(k0 - kv_computed_len, 0) // BLOCK_M
-                            q_act_end = max(q_act_beg, min(tl.cdiv(max(k1 + LOCAL_WINDOW - kv_computed_len, 0), BLOCK_M), num_q_chunks))
+                                _m13_exec_dkdv_local_128(
+                                    dk_ptr, dv_ptr, partial_dk_ptr, partial_dv_ptr,
+                                    do_ptr, delta_ptr, lse_ptr, q_ptr, k_ptr, v_ptr,
+                                    causal_mask_ptr, causal_mask_m_size, causal_mask_n_size,
+                                    b_id, q_start, kv_start, q_seq_len, kv_seq_len, kv_computed_len,
+                                    hkv, kv_col, q_sl_beg, b1, b1, b2, b2, q_sl_end,
+                                    out_mode, out_slot, True, False, scale,
+                                    stride_dkt, stride_dkh, stride_dkd, stride_dvt, stride_dvh, stride_dvd,
+                                    stride_p_b, stride_p_h, stride_p_s, stride_p_n, stride_p_d,
+                                    stride_dot, stride_doh, stride_dod, stride_delta_h, stride_delta_t,
+                                    stride_lse_h, stride_lse_t, stride_qt, stride_qh, stride_qd,
+                                    stride_kt, stride_kh, stride_kd, stride_vt, stride_vh, stride_vd,
+                                    GLOBAL_WINDOW, LOCAL_WINDOW, SINK_MODE, NUM_Q_HEADS, NUM_KV_HEADS, GQA_INTERLEAVE,
+                                    HEAD_DIM, BLOCK_D, BLOCK_M, BLOCK_N, HAS_PARTIAL_WS, USE_TILE_MIX_HINT,
+                                )
+                            else:
+                                loc_idx = tl.where(gw_first, item_idx - n_gw_items, item_idx)
+                                kv_col = gw_kv_chunks + loc_idx
+                                k0 = kv_col * BLOCK_N
+                                k1 = min(k0 + BLOCK_N, kv_seq_len)
+                                klen = k1 - k0
+                                q_act_beg = max(k0 - kv_computed_len, 0) // BLOCK_M
+                                q_act_end = max(q_act_beg, min(tl.cdiv(max(k1 + LOCAL_WINDOW - kv_computed_len, 0), BLOCK_M), num_q_chunks))
 
-                            f_beg_full = min(q_act_end, max(q_act_beg, tl.cdiv(max(k1 - 1 - kv_computed_len, 0), BLOCK_M)))
-                            f_end_full = min(q_act_end, min(max(0, (k0 + LOCAL_WINDOW + 1 - kv_computed_len) // BLOCK_M), q_seq_len // BLOCK_M))
-                            f_end_full = max(f_beg_full, f_end_full)
-                            f_beg = tl.where(klen == BLOCK_N, f_beg_full, q_act_beg)
-                            f_end = tl.where(klen == BLOCK_N, f_end_full, q_act_beg)
-                            p_top_beg, p_top_end = q_act_beg, min(f_beg, q_act_end)
-                            p_bot_beg, p_bot_end = max(f_end, q_act_beg), q_act_end
+                                f_beg_full = min(q_act_end, max(q_act_beg, tl.cdiv(max(k1 - 1 - kv_computed_len, 0), BLOCK_M)))
+                                f_end_full = min(q_act_end, min(max(0, (k0 + LOCAL_WINDOW + 1 - kv_computed_len) // BLOCK_M), q_seq_len // BLOCK_M))
+                                f_end_full = max(f_beg_full, f_end_full)
+                                f_beg = tl.where(klen == BLOCK_N, f_beg_full, q_act_beg)
+                                f_end = tl.where(klen == BLOCK_N, f_end_full, q_act_beg)
+                                p_top_beg, p_top_end = q_act_beg, min(f_beg, q_act_end)
+                                p_bot_beg, p_bot_end = max(f_end, q_act_beg), q_act_end
 
-                            _m13_exec_dkdv_local_128(
-                                dk_ptr, dv_ptr, partial_dk_ptr, partial_dv_ptr,
-                                do_ptr, delta_ptr, lse_ptr, q_ptr, k_ptr, v_ptr,
-                                b_id, q_start, kv_start, q_seq_len, kv_seq_len, kv_computed_len,
-                                hkv, kv_col, p_top_beg, p_top_end, f_beg, f_end, p_bot_beg, p_bot_end,
-                                0, 0, False, False, scale,
-                                stride_dkt, stride_dkh, stride_dkd, stride_dvt, stride_dvh, stride_dvd,
-                                stride_p_b, stride_p_h, stride_p_s, stride_p_n, stride_p_d,
-                                stride_dot, stride_doh, stride_dod, stride_delta_h, stride_delta_t,
-                                stride_lse_h, stride_lse_t, stride_qt, stride_qh, stride_qd,
-                                stride_kt, stride_kh, stride_kd, stride_vt, stride_vh, stride_vd,
-                                GLOBAL_WINDOW, LOCAL_WINDOW, NUM_Q_HEADS, NUM_KV_HEADS, GQA_INTERLEAVE,
-                                HEAD_DIM, BLOCK_D, BLOCK_M, BLOCK_N, HAS_PARTIAL_WS, USE_TILE_MIX_HINT,
-                            )
+                                _m13_exec_dkdv_local_128(
+                                    dk_ptr, dv_ptr, partial_dk_ptr, partial_dv_ptr,
+                                    do_ptr, delta_ptr, lse_ptr, q_ptr, k_ptr, v_ptr,
+                                    causal_mask_ptr, causal_mask_m_size, causal_mask_n_size,
+                                    b_id, q_start, kv_start, q_seq_len, kv_seq_len, kv_computed_len,
+                                    hkv, kv_col, p_top_beg, p_top_end, f_beg, f_end, p_bot_beg, p_bot_end,
+                                    0, 0, False, False, scale,
+                                    stride_dkt, stride_dkh, stride_dkd, stride_dvt, stride_dvh, stride_dvd,
+                                    stride_p_b, stride_p_h, stride_p_s, stride_p_n, stride_p_d,
+                                    stride_dot, stride_doh, stride_dod, stride_delta_h, stride_delta_t,
+                                    stride_lse_h, stride_lse_t, stride_qt, stride_qh, stride_qd,
+                                    stride_kt, stride_kh, stride_kd, stride_vt, stride_vh, stride_vd,
+                                    GLOBAL_WINDOW, LOCAL_WINDOW, SINK_MODE, NUM_Q_HEADS, NUM_KV_HEADS, GQA_INTERLEAVE,
+                                    HEAD_DIM, BLOCK_D, BLOCK_M, BLOCK_N, HAS_PARTIAL_WS, USE_TILE_MIX_HINT,
+                                )
                 die_task_cursor += tasks_per_die
             else:
                 # Route S2: Single-launch Channel A (local 128x128 [G, L)) + Channel B (narrow sink [0, G))
@@ -1170,129 +1254,134 @@ def _swa_m13_dkdv_body(
 
                 w_start = die_task_cursor // die_cores
                 w_end = tl.cdiv(die_task_cursor + tasks_per_die, die_cores)
-                for w in range(w_start, w_end):
-                    slot_in_wave = tl.where(w % 2 == 0, core_local, die_cores - 1 - core_local)
-                    local_task_id = w * die_cores + slot_in_wave - die_task_cursor
-                    if local_task_id >= 0 and local_task_id < tasks_per_die:
-                        item_idx = local_task_id // h_die
-                        hkv = die_id * h_die + (local_task_id % h_die)
+                if q_seq_len > 0 and kv_seq_len > 0:
+                    for w in range(w_start, w_end):
+                        slot_in_wave = tl.where(w % 2 == 0, core_local, die_cores - 1 - core_local)
+                        local_task_id = w * die_cores + slot_in_wave - die_task_cursor
+                        if local_task_id >= 0 and local_task_id < tasks_per_die:
+                            item_idx = local_task_id // h_die
+                            hkv = die_id * h_die + (local_task_id % h_die)
 
-                        if item_idx < n_loc_items:
-                            # Channel A: local pass over [G, L)
-                            kv_col = item_idx
-                            k0 = kv_col * BLOCK_N
-                            k1 = min(k0 + BLOCK_N, kv_seq_len)
-                            klen = k1 - k0
-                            eff_k0 = max(k0, GLOBAL_WINDOW)
-                            if eff_k0 < k1:
-                                q_act_beg = max(eff_k0 - kv_computed_len, 0) // BLOCK_M
-                                q_act_end = max(q_act_beg, min(tl.cdiv(max(k1 + LOCAL_WINDOW - kv_computed_len, 0), BLOCK_M), num_q_chunks))
-                                if kv_col * BLOCK_N < GLOBAL_WINDOW:
-                                    # Col overlaps [0, G): exclude k < G via partial path
-                                    _m13_exec_dkdv_local_128(
-                                        dk_ptr, dv_ptr, partial_dk_ptr, partial_dv_ptr,
-                                        do_ptr, delta_ptr, lse_ptr, q_ptr, k_ptr, v_ptr,
-                                        b_id, q_start, kv_start, q_seq_len, kv_seq_len, kv_computed_len,
-                                        hkv, kv_col, q_act_beg, q_act_end, q_act_end, q_act_end, q_act_end, q_act_end,
-                                        0, 0, False, True, scale,
-                                        stride_dkt, stride_dkh, stride_dkd, stride_dvt, stride_dvh, stride_dvd,
-                                        stride_p_b, stride_p_h, stride_p_s, stride_p_n, stride_p_d,
-                                        stride_dot, stride_doh, stride_dod, stride_delta_h, stride_delta_t,
-                                        stride_lse_h, stride_lse_t, stride_qt, stride_qh, stride_qd,
-                                        stride_kt, stride_kh, stride_kd, stride_vt, stride_vh, stride_vd,
-                                        GLOBAL_WINDOW, LOCAL_WINDOW, NUM_Q_HEADS, NUM_KV_HEADS, GQA_INTERLEAVE,
-                                        HEAD_DIM, BLOCK_D, BLOCK_M, BLOCK_N, False, USE_TILE_MIX_HINT,
-                                    )
-                                else:
-                                    f_beg_full = min(q_act_end, max(q_act_beg, tl.cdiv(max(k1 - 1 - kv_computed_len, 0), BLOCK_M)))
-                                    f_end_full = min(q_act_end, min(max(0, (k0 + LOCAL_WINDOW + 1 - kv_computed_len) // BLOCK_M), q_seq_len // BLOCK_M))
-                                    f_end_full = max(f_beg_full, f_end_full)
-                                    f_beg = tl.where(klen == BLOCK_N, f_beg_full, q_act_beg)
-                                    f_end = tl.where(klen == BLOCK_N, f_end_full, q_act_beg)
-                                    p_top_beg, p_top_end = q_act_beg, min(f_beg, q_act_end)
-                                    p_bot_beg, p_bot_end = max(f_end, q_act_beg), q_act_end
+                            if item_idx < n_loc_items:
+                                # Channel A: local pass over [G, L)
+                                kv_col = item_idx
+                                k0 = kv_col * BLOCK_N
+                                k1 = min(k0 + BLOCK_N, kv_seq_len)
+                                klen = k1 - k0
+                                eff_k0 = max(k0, GLOBAL_WINDOW)
+                                if eff_k0 < k1:
+                                    q_act_beg = max(eff_k0 - kv_computed_len, 0) // BLOCK_M
+                                    q_act_end = max(q_act_beg, min(tl.cdiv(max(k1 + LOCAL_WINDOW - kv_computed_len, 0), BLOCK_M), num_q_chunks))
+                                    if kv_col * BLOCK_N < GLOBAL_WINDOW:
+                                        # Col overlaps [0, G): exclude k < G via partial path
+                                        _m13_exec_dkdv_local_128(
+                                            dk_ptr, dv_ptr, partial_dk_ptr, partial_dv_ptr,
+                                            do_ptr, delta_ptr, lse_ptr, q_ptr, k_ptr, v_ptr,
+                                            causal_mask_ptr, causal_mask_m_size, causal_mask_n_size,
+                                            b_id, q_start, kv_start, q_seq_len, kv_seq_len, kv_computed_len,
+                                            hkv, kv_col, q_act_beg, q_act_end, q_act_end, q_act_end, q_act_end, q_act_end,
+                                            0, 0, False, True, scale,
+                                            stride_dkt, stride_dkh, stride_dkd, stride_dvt, stride_dvh, stride_dvd,
+                                            stride_p_b, stride_p_h, stride_p_s, stride_p_n, stride_p_d,
+                                            stride_dot, stride_doh, stride_dod, stride_delta_h, stride_delta_t,
+                                            stride_lse_h, stride_lse_t, stride_qt, stride_qh, stride_qd,
+                                            stride_kt, stride_kh, stride_kd, stride_vt, stride_vh, stride_vd,
+                                            GLOBAL_WINDOW, LOCAL_WINDOW, SINK_MODE, NUM_Q_HEADS, NUM_KV_HEADS, GQA_INTERLEAVE,
+                                            HEAD_DIM, BLOCK_D, BLOCK_M, BLOCK_N, False, USE_TILE_MIX_HINT,
+                                        )
+                                    else:
+                                        f_beg_full = min(q_act_end, max(q_act_beg, tl.cdiv(max(k1 - 1 - kv_computed_len, 0), BLOCK_M)))
+                                        f_end_full = min(q_act_end, min(max(0, (k0 + LOCAL_WINDOW + 1 - kv_computed_len) // BLOCK_M), q_seq_len // BLOCK_M))
+                                        f_end_full = max(f_beg_full, f_end_full)
+                                        f_beg = tl.where(klen == BLOCK_N, f_beg_full, q_act_beg)
+                                        f_end = tl.where(klen == BLOCK_N, f_end_full, q_act_beg)
+                                        p_top_beg, p_top_end = q_act_beg, min(f_beg, q_act_end)
+                                        p_bot_beg, p_bot_end = max(f_end, q_act_beg), q_act_end
 
-                                    _m13_exec_dkdv_local_128(
-                                        dk_ptr, dv_ptr, partial_dk_ptr, partial_dv_ptr,
-                                        do_ptr, delta_ptr, lse_ptr, q_ptr, k_ptr, v_ptr,
-                                        b_id, q_start, kv_start, q_seq_len, kv_seq_len, kv_computed_len,
-                                        hkv, kv_col, p_top_beg, p_top_end, f_beg, f_end, p_bot_beg, p_bot_end,
-                                        0, 0, False, False, scale,
-                                        stride_dkt, stride_dkh, stride_dkd, stride_dvt, stride_dvh, stride_dvd,
-                                        stride_p_b, stride_p_h, stride_p_s, stride_p_n, stride_p_d,
-                                        stride_dot, stride_doh, stride_dod, stride_delta_h, stride_delta_t,
-                                        stride_lse_h, stride_lse_t, stride_qt, stride_qh, stride_qd,
-                                        stride_kt, stride_kh, stride_kd, stride_vt, stride_vh, stride_vd,
-                                        GLOBAL_WINDOW, LOCAL_WINDOW, NUM_Q_HEADS, NUM_KV_HEADS, GQA_INTERLEAVE,
-                                        HEAD_DIM, BLOCK_D, BLOCK_M, BLOCK_N, False, USE_TILE_MIX_HINT,
-                                    )
-                        else:
-                            # Channel B: narrow sink [0, G)
-                            s_item = item_idx - n_loc_items
-                            sink_col = s_item // s_sink
-                            s_idx = s_item % s_sink
-                            sk0 = sink_col * BLOCK_N_SINK
-                            q_act_beg = max(sk0 - kv_computed_len, 0) // BLOCK_M
-                            q_act_end = num_q_chunks
-                            total_q = max(0, q_act_end - q_act_beg)
-                            base = total_q // s_sink
-                            rem = total_q % s_sink
-                            q_sl_beg = q_act_beg + s_idx * base + min(s_idx, rem)
-                            q_sl_end = q_sl_beg + base + tl.where(s_idx < rem, 1, 0)
-                            out_slot = sink_col * s_sink + s_idx
+                                        _m13_exec_dkdv_local_128(
+                                            dk_ptr, dv_ptr, partial_dk_ptr, partial_dv_ptr,
+                                            do_ptr, delta_ptr, lse_ptr, q_ptr, k_ptr, v_ptr,
+                                            causal_mask_ptr, causal_mask_m_size, causal_mask_n_size,
+                                            b_id, q_start, kv_start, q_seq_len, kv_seq_len, kv_computed_len,
+                                            hkv, kv_col, p_top_beg, p_top_end, f_beg, f_end, p_bot_beg, p_bot_end,
+                                            0, 0, False, False, scale,
+                                            stride_dkt, stride_dkh, stride_dkd, stride_dvt, stride_dvh, stride_dvd,
+                                            stride_p_b, stride_p_h, stride_p_s, stride_p_n, stride_p_d,
+                                            stride_dot, stride_doh, stride_dod, stride_delta_h, stride_delta_t,
+                                            stride_lse_h, stride_lse_t, stride_qt, stride_qh, stride_qd,
+                                            stride_kt, stride_kh, stride_kd, stride_vt, stride_vh, stride_vd,
+                                            GLOBAL_WINDOW, LOCAL_WINDOW, SINK_MODE, NUM_Q_HEADS, NUM_KV_HEADS, GQA_INTERLEAVE,
+                                            HEAD_DIM, BLOCK_D, BLOCK_M, BLOCK_N, False, USE_TILE_MIX_HINT,
+                                        )
+                            else:
+                                # Channel B: narrow sink [0, G)
+                                s_item = item_idx - n_loc_items
+                                sink_col = s_item // s_sink
+                                s_idx = s_item % s_sink
+                                sk0 = sink_col * BLOCK_N_SINK
+                                q_act_beg = max(sk0 - kv_computed_len, 0) // BLOCK_M
+                                q_act_end = num_q_chunks
+                                total_q = max(0, q_act_end - q_act_beg)
+                                base = total_q // s_sink
+                                rem = total_q % s_sink
+                                q_sl_beg = q_act_beg + s_idx * base + min(s_idx, rem)
+                                q_sl_end = q_sl_beg + base + tl.where(s_idx < rem, 1, 0)
+                                out_slot = sink_col * s_sink + s_idx
 
-                            _m13_exec_dkdv_narrow_sink(
-                                partial_dk_ptr, partial_dv_ptr,
-                                do_ptr, delta_ptr, lse_ptr, q_ptr, k_ptr, v_ptr,
-                                b_id, q_start, kv_start, q_seq_len, kv_seq_len, kv_computed_len,
-                                hkv, sink_col, q_sl_beg, q_sl_end, out_slot, scale,
-                                stride_p_b, stride_p_h, stride_p_s, stride_p_n, stride_p_d,
-                                stride_dot, stride_doh, stride_dod, stride_delta_h, stride_delta_t,
-                                stride_lse_h, stride_lse_t, stride_qt, stride_qh, stride_qd,
-                                stride_kt, stride_kh, stride_kd, stride_vt, stride_vh, stride_vd,
-                                GLOBAL_WINDOW, NUM_Q_HEADS, NUM_KV_HEADS, GQA_INTERLEAVE,
-                                HEAD_DIM, BLOCK_D, BLOCK_M, BLOCK_N_SINK, USE_TILE_MIX_HINT,
-                            )
+                                _m13_exec_dkdv_narrow_sink(
+                                    partial_dk_ptr, partial_dv_ptr,
+                                    do_ptr, delta_ptr, lse_ptr, q_ptr, k_ptr, v_ptr, sink_band_ptr,
+                                    b_id, q_start, kv_start, q_seq_len, kv_seq_len, kv_computed_len,
+                                    hkv, sink_col, q_sl_beg, q_sl_end, out_slot, scale,
+                                    stride_p_b, stride_p_h, stride_p_s, stride_p_n, stride_p_d,
+                                    stride_dot, stride_doh, stride_dod, stride_delta_h, stride_delta_t,
+                                    stride_lse_h, stride_lse_t, stride_qt, stride_qh, stride_qd,
+                                    stride_kt, stride_kh, stride_kd, stride_vt, stride_vh, stride_vd,
+                                    GLOBAL_WINDOW, NUM_Q_HEADS, NUM_KV_HEADS, GQA_INTERLEAVE,
+                                    HEAD_DIM, BLOCK_D, BLOCK_M, BLOCK_N_SINK, USE_TILE_MIX_HINT,
+                                )
                 die_task_cursor += tasks_per_die
         else:
             # G == 0: 28/28 active dual-die 3-segment local SWA
             tasks_per_die = num_kv_chunks * h_die
             w_start = die_task_cursor // die_cores
             w_end = tl.cdiv(die_task_cursor + tasks_per_die, die_cores)
-            for w in range(w_start, w_end):
-                slot_in_wave = tl.where(w % 2 == 0, core_local, die_cores - 1 - core_local)
-                local_task_id = w * die_cores + slot_in_wave - die_task_cursor
-                if local_task_id >= 0 and local_task_id < tasks_per_die:
-                    kv_col = local_task_id // h_die
-                    hkv = die_id * h_die + (local_task_id % h_die)
-                    k0 = kv_col * BLOCK_N
-                    k1 = min(k0 + BLOCK_N, kv_seq_len)
-                    klen = k1 - k0
-                    q_act_beg = max(k0 - kv_computed_len, 0) // BLOCK_M
-                    q_act_end = max(q_act_beg, min(tl.cdiv(max(k1 + LOCAL_WINDOW - kv_computed_len, 0), BLOCK_M), num_q_chunks))
+            if q_seq_len > 0 and kv_seq_len > 0:
+                for w in range(w_start, w_end):
+                    slot_in_wave = tl.where(w % 2 == 0, core_local, die_cores - 1 - core_local)
+                    local_task_id = w * die_cores + slot_in_wave - die_task_cursor
+                    if local_task_id >= 0 and local_task_id < tasks_per_die:
+                        kv_col = local_task_id // h_die
+                        hkv = die_id * h_die + (local_task_id % h_die)
+                        k0 = kv_col * BLOCK_N
+                        k1 = min(k0 + BLOCK_N, kv_seq_len)
+                        klen = k1 - k0
+                        q_act_beg = max(k0 - kv_computed_len, 0) // BLOCK_M
+                        q_act_end = max(q_act_beg, min(tl.cdiv(max(k1 + LOCAL_WINDOW - kv_computed_len, 0), BLOCK_M), num_q_chunks))
 
-                    f_beg_full = min(q_act_end, max(q_act_beg, tl.cdiv(max(k1 - 1 - kv_computed_len, 0), BLOCK_M)))
-                    f_end_full = min(q_act_end, min(max(0, (k0 + LOCAL_WINDOW + 1 - kv_computed_len) // BLOCK_M), q_seq_len // BLOCK_M))
-                    f_end_full = max(f_beg_full, f_end_full)
-                    f_beg = tl.where(klen == BLOCK_N, f_beg_full, q_act_beg)
-                    f_end = tl.where(klen == BLOCK_N, f_end_full, q_act_beg)
-                    p_top_beg, p_top_end = q_act_beg, min(f_beg, q_act_end)
-                    p_bot_beg, p_bot_end = max(f_end, q_act_beg), q_act_end
+                        f_beg_full = min(q_act_end, max(q_act_beg, tl.cdiv(max(k1 - 1 - kv_computed_len, 0), BLOCK_M)))
+                        f_end_full = min(q_act_end, min(max(0, (k0 + LOCAL_WINDOW + 1 - kv_computed_len) // BLOCK_M), q_seq_len // BLOCK_M))
+                        f_end_full = max(f_beg_full, f_end_full)
+                        f_beg = tl.where(klen == BLOCK_N, f_beg_full, q_act_beg)
+                        f_end = tl.where(klen == BLOCK_N, f_end_full, q_act_beg)
+                        p_top_beg, p_top_end = q_act_beg, min(f_beg, q_act_end)
+                        p_bot_beg, p_bot_end = max(f_end, q_act_beg), q_act_end
 
-                    _m13_exec_dkdv_local_128(
-                        dk_ptr, dv_ptr, partial_dk_ptr, partial_dv_ptr,
-                        do_ptr, delta_ptr, lse_ptr, q_ptr, k_ptr, v_ptr,
-                        b_id, q_start, kv_start, q_seq_len, kv_seq_len, kv_computed_len,
-                        hkv, kv_col, p_top_beg, p_top_end, f_beg, f_end, p_bot_beg, p_bot_end,
-                        0, 0, False, False, scale,
-                        stride_dkt, stride_dkh, stride_dkd, stride_dvt, stride_dvh, stride_dvd,
-                        stride_p_b, stride_p_h, stride_p_s, stride_p_n, stride_p_d,
-                        stride_dot, stride_doh, stride_dod, stride_delta_h, stride_delta_t,
-                        stride_lse_h, stride_lse_t, stride_qt, stride_qh, stride_qd,
-                        stride_kt, stride_kh, stride_kd, stride_vt, stride_vh, stride_vd,
-                        GLOBAL_WINDOW, LOCAL_WINDOW, NUM_Q_HEADS, NUM_KV_HEADS, GQA_INTERLEAVE,
-                        HEAD_DIM, BLOCK_D, BLOCK_M, BLOCK_N, False, USE_TILE_MIX_HINT,
-                    )
+                        _m13_exec_dkdv_local_128(
+                            dk_ptr, dv_ptr, partial_dk_ptr, partial_dv_ptr,
+                            do_ptr, delta_ptr, lse_ptr, q_ptr, k_ptr, v_ptr,
+                            causal_mask_ptr, causal_mask_m_size, causal_mask_n_size,
+                            b_id, q_start, kv_start, q_seq_len, kv_seq_len, kv_computed_len,
+                            hkv, kv_col, p_top_beg, p_top_end, f_beg, f_end, p_bot_beg, p_bot_end,
+                            0, 0, False, False, scale,
+                            stride_dkt, stride_dkh, stride_dkd, stride_dvt, stride_dvh, stride_dvd,
+                            stride_p_b, stride_p_h, stride_p_s, stride_p_n, stride_p_d,
+                            stride_dot, stride_doh, stride_dod, stride_delta_h, stride_delta_t,
+                            stride_lse_h, stride_lse_t, stride_qt, stride_qh, stride_qd,
+                            stride_kt, stride_kh, stride_kd, stride_vt, stride_vh, stride_vd,
+                            GLOBAL_WINDOW, LOCAL_WINDOW, SINK_MODE, NUM_Q_HEADS, NUM_KV_HEADS, GQA_INTERLEAVE,
+                            HEAD_DIM, BLOCK_D, BLOCK_M, BLOCK_N, False, USE_TILE_MIX_HINT,
+                        )
             die_task_cursor += tasks_per_die
 
 
@@ -1307,19 +1396,11 @@ def _get_m13_fwd_configs():
             {
                 "BLOCK_M": 128,
                 "BLOCK_N": 128,
-                "multibuffer": MF,
+                "multibuffer": False,
                 "unit_flag": uf,
-                "limit_auto_multi_buffer_only_for_local_buffer": False,
                 "limit_auto_multi_buffer_of_local_buffer": "no-l0c",
-                "set_workspace_multibuffer": ws_mb,
-                "enable_hivm_auto_cv_balance": True,
-                "tile_mix_cube_loop": cl,
-                "tile_mix_vector_loop": vl,
             }
         )
-        for MF in [True]
-        for ws_mb in [2, 4]
-        for cl, vl in [(2, 4), (4, 4)]
     ]
 
 
@@ -1330,26 +1411,19 @@ def _get_m13_bwd_configs():
             {
                 "BLOCK_M": 128,
                 "BLOCK_N": 128,
-                "multibuffer": MF,
+                "multibuffer": False,
                 "unit_flag": uf,
-                "limit_auto_multi_buffer_only_for_local_buffer": False,
                 "limit_auto_multi_buffer_of_local_buffer": "no-l0c",
-                "set_workspace_multibuffer": ws_mb,
-                "enable_hivm_auto_cv_balance": True,
-                "tile_mix_cube_loop": cl,
-                "tile_mix_vector_loop": vl,
             }
         )
-        for MF in [False, True]
-        for ws_mb in [2, 4]
-        for cl, vl in [(2, 2), (2, 4)]
     ]
 
 
-@triton.autotune(configs=_get_m13_fwd_configs(), key=["HEAD_DIM", "GLOBAL_WINDOW", "SINK_MODE", "BLOCK_N_SINK"])
+@triton.autotune(configs=_get_m13_fwd_configs(), key=["HEAD_DIM", "GLOBAL_WINDOW", "LOCAL_WINDOW", "SINK_MODE", "BLOCK_N_SINK"])
 @triton.jit
 def _swa_m13_fwd_kernel(
     o_ptr, o_f32_ptr, lse_ptr, q_ptr, k_ptr, v_ptr,
+    causal_mask_ptr, causal_mask_m_size: tl.constexpr, causal_mask_n_size: tl.constexpr, sink_band_ptr,
     bsz, cu_q_lens_ptr, cu_total_seq_lens_ptr, scale,
     stride_ot, stride_oh, stride_od,
     stride_ot_f32, stride_oh_f32, stride_od_f32,
@@ -1366,6 +1440,7 @@ def _swa_m13_fwd_kernel(
 ):
     _swa_m13_fwd_body(
         o_ptr, o_f32_ptr, lse_ptr, q_ptr, k_ptr, v_ptr,
+        causal_mask_ptr, causal_mask_m_size, causal_mask_n_size, sink_band_ptr,
         bsz, cu_q_lens_ptr, cu_total_seq_lens_ptr, scale,
         stride_ot, stride_oh, stride_od, stride_ot_f32, stride_oh_f32, stride_od_f32,
         stride_lse_h, stride_lse_t, stride_qt, stride_qh, stride_qd,
@@ -1375,10 +1450,11 @@ def _swa_m13_fwd_kernel(
     )
 
 
-@triton.autotune(configs=_get_m13_bwd_configs(), key=["HEAD_DIM", "GLOBAL_WINDOW", "SINK_MODE", "BLOCK_N_SINK"])
+@triton.autotune(configs=_get_m13_bwd_configs(), key=["HEAD_DIM", "GLOBAL_WINDOW", "LOCAL_WINDOW", "SINK_MODE", "BLOCK_N_SINK"])
 @triton.jit
 def _swa_m13_dq_kernel(
     dq_ptr, do_ptr, delta_ptr, lse_ptr, q_ptr, k_ptr, v_ptr,
+    causal_mask_ptr, causal_mask_m_size: tl.constexpr, causal_mask_n_size: tl.constexpr, sink_band_ptr,
     bsz, cu_q_lens_ptr, cu_total_seq_lens_ptr, scale,
     stride_dqt, stride_dqh, stride_dqd,
     stride_dot, stride_doh, stride_dod,
@@ -1395,6 +1471,7 @@ def _swa_m13_dq_kernel(
 ):
     _swa_m13_dq_body(
         dq_ptr, do_ptr, delta_ptr, lse_ptr, q_ptr, k_ptr, v_ptr,
+        causal_mask_ptr, causal_mask_m_size, causal_mask_n_size, sink_band_ptr,
         bsz, cu_q_lens_ptr, cu_total_seq_lens_ptr, scale,
         stride_dqt, stride_dqh, stride_dqd, stride_dot, stride_doh, stride_dod,
         stride_delta_h, stride_delta_t, stride_lse_h, stride_lse_t,
@@ -1407,12 +1484,13 @@ def _swa_m13_dq_kernel(
 
 @triton.autotune(
     configs=_get_m13_bwd_configs(),
-    key=["HEAD_DIM", "GLOBAL_WINDOW", "SINK_MODE", "BLOCK_N_SINK", "HAS_PARTIAL_WS"],
+    key=["HEAD_DIM", "GLOBAL_WINDOW", "LOCAL_WINDOW", "SINK_MODE", "BLOCK_N_SINK", "HAS_PARTIAL_WS"],
 )
 @triton.jit
 def _swa_m13_dkdv_kernel(
     dk_ptr, dv_ptr, partial_dk_ptr, partial_dv_ptr,
     do_ptr, delta_ptr, lse_ptr, q_ptr, k_ptr, v_ptr,
+    causal_mask_ptr, causal_mask_m_size: tl.constexpr, causal_mask_n_size: tl.constexpr, sink_band_ptr,
     bsz, cu_q_lens_ptr, cu_total_seq_lens_ptr, scale,
     stride_dkt, stride_dkh, stride_dkd,
     stride_dvt, stride_dvh, stride_dvd,
@@ -1434,6 +1512,7 @@ def _swa_m13_dkdv_kernel(
     _swa_m13_dkdv_body(
         dk_ptr, dv_ptr, partial_dk_ptr, partial_dv_ptr,
         do_ptr, delta_ptr, lse_ptr, q_ptr, k_ptr, v_ptr,
+        causal_mask_ptr, causal_mask_m_size, causal_mask_n_size, sink_band_ptr,
         bsz, cu_q_lens_ptr, cu_total_seq_lens_ptr, scale,
         stride_dkt, stride_dkh, stride_dkd, stride_dvt, stride_dvh, stride_dvd,
         stride_p_b, stride_p_h, stride_p_s, stride_p_n, stride_p_d,
@@ -1711,8 +1790,16 @@ def swa_m13_fwd_impl(
     launch_kwargs["enable_buffer_insert_optimization"] = True
     launch_kwargs["enable_ub_refine_opt"] = True
 
+    tmpl_gw = gw if (gw > 0 and s_mode_id == 1) else 0
+    causal_mask = get_mask_causal_with_window(
+        128, 128, local_window_size=lw, global_window_size=tmpl_gw, device=q.device
+    )
+    sink_band = get_narrow_sink_band(128, bn_sink, device=q.device)
+
     _swa_m13_fwd_kernel[(cube_num,)](
-        o, o_f32, softmax_lse, q, k, v, bsz, cu_q_lens, cu_total_seq_lens, softmax_scale,
+        o, o_f32, softmax_lse, q, k, v,
+        causal_mask, causal_mask.shape[0], causal_mask.shape[1], sink_band,
+        bsz, cu_q_lens, cu_total_seq_lens, softmax_scale,
         o.stride(0), o.stride(1), o.stride(2),
         of32_st, of32_sh, of32_sd,
         softmax_lse.stride(0), softmax_lse.stride(1),
@@ -1743,7 +1830,7 @@ def swa_m13_bwd_impl(
     softmax_scale: Optional[float] = None,
     gqa_interleave: bool = False,
     sink_mode: str = "s2_bn16",
-    use_tile_mix_hint: bool = True,
+    use_tile_mix_hint: bool = False,
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     assert is_causal, "swa_m13_bwd_impl expects causal SWA"
     gw, s_mode_id, bn_sink = _resolve_sink_mode(sink_mode, global_window_size)
@@ -1796,10 +1883,17 @@ def swa_m13_bwd_impl(
         partial_dv = dv
         p_sb = p_sh = p_ss = p_sn = p_sd = 0
 
+    tmpl_gw = gw if (gw > 0 and s_mode_id == 1) else 0
+    causal_mask = get_mask_causal_with_window(
+        128, 128, local_window_size=lw, global_window_size=tmpl_gw, device=q.device
+    )
+    sink_band = get_narrow_sink_band(128, bn_sink, device=q.device)
+
     dkdv_kwargs = _default_cv_launch_kwargs()
     dkdv_kwargs["intra_cache_num"] = 1
     _swa_m13_dkdv_kernel[grid](
         dk, dv, partial_dk, partial_dv, do, delta, softmax_lse, q, k, v,
+        causal_mask, causal_mask.shape[0], causal_mask.shape[1], sink_band,
         bsz, cu_q_lens, cu_total_seq_lens, softmax_scale,
         dk.stride(0), dk.stride(1), dk.stride(2),
         dv.stride(0), dv.stride(1), dv.stride(2),
@@ -1838,6 +1932,7 @@ def swa_m13_bwd_impl(
     dq_kwargs = _default_cv_launch_kwargs()
     _swa_m13_dq_kernel[grid](
         dq, do, delta, softmax_lse, q, k, v,
+        causal_mask, causal_mask.shape[0], causal_mask.shape[1], sink_band,
         bsz, cu_q_lens, cu_total_seq_lens, softmax_scale,
         dq.stride(0), dq.stride(1), dq.stride(2),
         do.stride(0), do.stride(1), do.stride(2),

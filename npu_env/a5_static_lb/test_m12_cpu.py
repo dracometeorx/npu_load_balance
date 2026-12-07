@@ -116,11 +116,20 @@ def test_ast_and_imports():
                 checked_launches += 1
     assert checked_launches >= 8, f"Expected >= 8 kernel launches, checked {checked_launches}"
 
+    assert "q_pos_offs >=" not in src, "Banned 2D int32 coordinate mask broadcast found in swa_m12_causal.py"
+    assert "get_causal_tril_band" in src
+
     mod = importlib.import_module("swa_m12_causal")
     assert hasattr(mod, "swa_m12_causal_fwd_impl")
     assert hasattr(mod, "swa_m12_causal_bwd_impl")
     assert hasattr(mod, "swa_fwd_impl")
     assert hasattr(mod, "swa_bwd_impl")
+    bwd_cfgs = mod._get_bwd_autotune_configs()
+    assert len(bwd_cfgs) == 1
+    assert bwd_cfgs[0].kwargs["multibuffer"] is False
+    assert bwd_cfgs[0].kwargs["BLOCK_M"] == 128 and bwd_cfgs[0].kwargs["BLOCK_N"] == 128
+    import inspect
+    assert inspect.signature(mod.swa_m12_causal_bwd_impl).parameters["use_tile_mix_hint"].default is False
 
 
 def test_dual_die_zigzag_and_affinity():
@@ -346,10 +355,48 @@ def test_split_q_all_small_nq():
         assert weights == sorted(weights, reverse=True)
 
 
+def test_causal_tril_band_mask_out_equiv():
+    bm = bn = 128
+    # Build (3*BM, BN) table in pure Python identically to get_causal_tril_band
+    band = [[((r - bm) >= c) for c in range(bn)] for r in range(3 * bm)]
+
+    def load_band(q_pos: int, k0: int):
+        d = max(min(q_pos - k0, bm), -bm)
+        r0 = bm + d
+        return [band[r0 + m] for m in range(bm)]
+
+    for L in (1000, 1024, 4096, 16384, 52000):
+        for kv_comp in (0, 37, 256):
+            q_len, kv_len = L, L + kv_comp
+            nq = _cdiv(q_len, bm)
+            nk = _cdiv(kv_len, bn)
+            sample_q = sorted({0, 1, nq - 2, nq - 1} & set(range(nq)))
+            for q_row in sample_q:
+                q0 = q_row * bm
+                q_pos = q0 + kv_comp
+                # Include diag, below-diag, beyond-diag, and last KV block
+                diag_k = max(0, q_pos // bn)
+                cand_k = {0, diag_k - 1, diag_k, diag_k + 1, nk - 1}
+                for kv_col in sorted(k for k in cand_k if 0 <= k < nk):
+                    k0 = kv_col * bn
+                    loaded = load_band(q_pos, k0)
+                    for m in (0, 1, 63, bm - 1):
+                        qv = (q0 + m) < q_len
+                        row = loaded[m]
+                        for n in (0, 1, 31, bn - 1):
+                            kv = (k0 + n) < kv_len
+                            got = row[n] and qv and kv
+                            exp = ((q_pos + m) >= (k0 + n)) and qv and kv
+                            assert got == exp, (
+                                f"Mismatch L={L}, kv_comp={kv_comp}, q_row={q_row}, kv_col={kv_col}, m={m}, n={n}: got={got}, exp={exp}"
+                            )
+
+
 def main() -> int:
     test_ast_and_imports()
     test_dual_die_zigzag_and_affinity()
     test_full_partial_tile_coverage()
+    test_causal_tril_band_mask_out_equiv()
     test_split_q_all_small_nq()
     cases = bench_m12.build_m12_cases("all")
     assert len(cases) == 4
