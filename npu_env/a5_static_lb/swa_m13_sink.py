@@ -47,8 +47,6 @@ def _m13_acc_fwd(
     acc_ptr, l_i, m_i, q, K_block_ptr, V_block_ptr, mask, qk_scale,
     USE_TILE_MIX_HINT: tl.constexpr,
 ):
-    if mask is False:
-        return acc_ptr, l_i, m_i
     k = tl.load(K_block_ptr, boundary_check=(0, 1), padding_option="zero")
     k_T = tl.trans(k)
     qk = tl.dot(q, k_T) * qk_scale
@@ -77,8 +75,6 @@ def _m13_bwd_dq_block(
     dq_ptr, d, lse, q, do, K_block_ptr, V_block_ptr, mask, qk_scale,
     USE_TILE_MIX_HINT: tl.constexpr,
 ):
-    if mask is False:
-        return dq_ptr
     k = tl.load(K_block_ptr, boundary_check=(0, 1), padding_option="zero")
     k_T = tl.trans(k)
     qk = tl.dot(q, k_T) * qk_scale
@@ -101,8 +97,6 @@ def _m13_bwd_dkdv_block(
     dk_ptr, dv_ptr, d, lse, Q_block_ptr, DO_block_ptr, k, v, mask, qk_scale,
     USE_TILE_MIX_HINT: tl.constexpr,
 ):
-    if mask is False:
-        return dk_ptr, dv_ptr
     q = tl.load(Q_block_ptr, boundary_check=(0, 1), padding_option="zero")
     k_T = tl.trans(k)
     qk = tl.dot(q, k_T) * qk_scale
@@ -524,174 +518,190 @@ def _m13_exec_dkdv_local_128(
     """Unified 5-tuple dK/dV 128x128 body: (hkv, kv_col, p_top/p_bot, f_mid, out_mode/slot)."""
     kv_block_start = kv_col * BLOCK_N
     kv_block_end = min(kv_block_start + BLOCK_N, kv_seq_len)
-    if kv_block_end <= kv_block_start:
-        return
+    if kv_block_end > kv_block_start:
+        cur_k_block = tl.load(
+            tl.make_block_ptr(
+                base=k_ptr + kv_start * stride_kt + hkv * stride_kh,
+                shape=(kv_seq_len, HEAD_DIM), strides=(stride_kt, stride_kd),
+                offsets=(kv_block_start.to(tl.int32), 0), block_shape=(BLOCK_N, BLOCK_D), order=(1, 0),
+            ),
+            boundary_check=(0, 1), padding_option="zero",
+        )
+        cur_v_block = tl.load(
+            tl.make_block_ptr(
+                base=v_ptr + kv_start * stride_vt + hkv * stride_vh,
+                shape=(kv_seq_len, HEAD_DIM), strides=(stride_vt, stride_vd),
+                offsets=(kv_block_start.to(tl.int32), 0), block_shape=(BLOCK_N, BLOCK_D), order=(1, 0),
+            ),
+            boundary_check=(0, 1), padding_option="zero",
+        )
 
-    cur_k_block = tl.load(
-        tl.make_block_ptr(
-            base=k_ptr + kv_start * stride_kt + hkv * stride_kh,
-            shape=(kv_seq_len, HEAD_DIM), strides=(stride_kt, stride_kd),
-            offsets=(kv_block_start.to(tl.int32), 0), block_shape=(BLOCK_N, BLOCK_D), order=(1, 0),
-        ),
-        boundary_check=(0, 1), padding_option="zero",
-    )
-    cur_v_block = tl.load(
-        tl.make_block_ptr(
-            base=v_ptr + kv_start * stride_vt + hkv * stride_vh,
-            shape=(kv_seq_len, HEAD_DIM), strides=(stride_vt, stride_vd),
-            offsets=(kv_block_start.to(tl.int32), 0), block_shape=(BLOCK_N, BLOCK_D), order=(1, 0),
-        ),
-        boundary_check=(0, 1), padding_option="zero",
-    )
+        dk = tl.zeros((BLOCK_N, HEAD_DIM), dtype=tl.float32)
+        dv = tl.zeros((BLOCK_N, HEAD_DIM), dtype=tl.float32)
+        k_offs = (kv_block_start + tl.arange(0, BLOCK_N))[None, :]
+        kv_valid = k_offs < kv_seq_len
 
-    dk = tl.zeros((BLOCK_N, HEAD_DIM), dtype=tl.float32)
-    dv = tl.zeros((BLOCK_N, HEAD_DIM), dtype=tl.float32)
-    k_offs = (kv_block_start + tl.arange(0, BLOCK_N))[None, :]
-    kv_valid = k_offs < kv_seq_len
+        # Hoisted 1D sink column mask for S1 pure-sink Q-slices (q_block >= q_loc_end)
+        if IS_GW_COL:
+            sink_col_mask = (k_offs < GLOBAL_WINDOW) & kv_valid
+            sink_2d_mask = tl.broadcast_to(sink_col_mask, (BLOCK_M, BLOCK_N))
 
-    # Hoisted 1D sink column mask for S1 pure-sink Q-slices (q_block >= q_loc_end)
-    if IS_GW_COL:
-        sink_col_mask = (k_offs < GLOBAL_WINDOW) & kv_valid
-        sink_2d_mask = tl.broadcast_to(sink_col_mask, (BLOCK_M, BLOCK_N))
+        for q_head_rpt in range(NUM_Q_HEADS // NUM_KV_HEADS):
+            if GQA_INTERLEAVE:
+                q_head_id = NUM_KV_HEADS * q_head_rpt + hkv
+            else:
+                q_head_id = q_head_rpt + hkv * (NUM_Q_HEADS // NUM_KV_HEADS)
 
-    for q_head_rpt in range(NUM_Q_HEADS // NUM_KV_HEADS):
-        if GQA_INTERLEAVE:
-            q_head_id = NUM_KV_HEADS * q_head_rpt + hkv
+            lse_i_ptr = lse_ptr + q_head_id * stride_lse_h + q_start * stride_lse_t
+            delta_i_ptr = delta_ptr + q_head_id * stride_delta_h + q_start * stride_delta_t
+
+            # Segment 1: p_top (top diagonal, or S1 local+sink overlap)
+            for q_block_id in range(p_top_beg, p_top_end):
+                q_block_start = q_block_id * BLOCK_M
+                q_offs = q_block_start + tl.arange(0, BLOCK_M)
+                q_pos_offs = (q_offs + kv_computed_len)[:, None]
+                q_valid = q_offs[:, None] < q_seq_len
+                if IS_GW_COL:
+                    band = (q_pos_offs <= k_offs + LOCAL_WINDOW) | (k_offs < GLOBAL_WINDOW)
+                    mask = (q_pos_offs >= k_offs) & (band & (q_valid & kv_valid))
+                elif EXCLUDE_SINK_BAND:
+                    in_loc = (q_pos_offs >= k_offs) & (q_pos_offs <= k_offs + LOCAL_WINDOW)
+                    col_ok = (k_offs >= GLOBAL_WINDOW) & kv_valid
+                    mask = in_loc & (q_valid & col_ok)
+                else:
+                    mask = ((q_pos_offs >= k_offs) & (q_pos_offs <= k_offs + LOCAL_WINDOW)) & (q_valid & kv_valid)
+                cur_q = tl.make_block_ptr(
+                    base=q_ptr + q_start * stride_qt + q_head_id * stride_qh,
+                    shape=(q_seq_len, HEAD_DIM), strides=(stride_qt, stride_qd),
+                    offsets=(q_block_start.to(tl.int32), 0), block_shape=(BLOCK_M, BLOCK_D), order=(1, 0),
+                )
+                cur_do = tl.make_block_ptr(
+                    base=do_ptr + q_start * stride_dot + q_head_id * stride_doh,
+                    shape=(q_seq_len, HEAD_DIM), strides=(stride_dot, stride_dod),
+                    offsets=(q_block_start.to(tl.int32), 0), block_shape=(BLOCK_M, BLOCK_D), order=(1, 0),
+                )
+                cur_delta = tl.load(delta_i_ptr + q_offs * stride_delta_t, mask=q_offs < q_seq_len, other=0.0)
+                cur_lse = tl.load(lse_i_ptr + q_offs * stride_lse_t, mask=q_offs < q_seq_len, other=0.0)
+                dk, dv = _m13_bwd_dkdv_block(
+                    dk, dv, cur_delta, cur_lse, cur_q, cur_do,
+                    cur_k_block, cur_v_block, mask, scale, USE_TILE_MIX_HINT,
+                )
+
+            # Segment 2: full interior (mask=True for local, or hoisted 1D sink mask for S1 pure-sink slices)
+            for q_block_id in range(f_beg, f_end):
+                q_block_start = q_block_id * BLOCK_M
+                q_offs = q_block_start + tl.arange(0, BLOCK_M)
+                cur_q = tl.make_block_ptr(
+                    base=q_ptr + q_start * stride_qt + q_head_id * stride_qh,
+                    shape=(q_seq_len, HEAD_DIM), strides=(stride_qt, stride_qd),
+                    offsets=(q_block_start.to(tl.int32), 0), block_shape=(BLOCK_M, BLOCK_D), order=(1, 0),
+                )
+                cur_do = tl.make_block_ptr(
+                    base=do_ptr + q_start * stride_dot + q_head_id * stride_doh,
+                    shape=(q_seq_len, HEAD_DIM), strides=(stride_dot, stride_dod),
+                    offsets=(q_block_start.to(tl.int32), 0), block_shape=(BLOCK_M, BLOCK_D), order=(1, 0),
+                )
+                cur_delta = tl.load(delta_i_ptr + q_offs * stride_delta_t, mask=q_offs < q_seq_len, other=0.0)
+                cur_lse = tl.load(lse_i_ptr + q_offs * stride_lse_t, mask=q_offs < q_seq_len, other=0.0)
+                if IS_GW_COL:
+                    dk, dv = _m13_bwd_dkdv_block(
+                        dk, dv, cur_delta, cur_lse, cur_q, cur_do,
+                        cur_k_block, cur_v_block, sink_2d_mask, scale, USE_TILE_MIX_HINT,
+                    )
+                else:
+                    dk, dv = _m13_bwd_dkdv_block(
+                        dk, dv, cur_delta, cur_lse, cur_q, cur_do,
+                        cur_k_block, cur_v_block, True, scale, USE_TILE_MIX_HINT,
+                    )
+
+            # Segment 3: p_bot (bottom anti-diag / OOB Q/KV tail)
+            for q_block_id in range(p_bot_beg, p_bot_end):
+                q_block_start = q_block_id * BLOCK_M
+                q_offs = q_block_start + tl.arange(0, BLOCK_M)
+                q_pos_offs = (q_offs + kv_computed_len)[:, None]
+                q_valid = q_offs[:, None] < q_seq_len
+                if IS_GW_COL:
+                    band = (q_pos_offs <= k_offs + LOCAL_WINDOW) | (k_offs < GLOBAL_WINDOW)
+                    mask = (q_pos_offs >= k_offs) & (band & (q_valid & kv_valid))
+                elif EXCLUDE_SINK_BAND:
+                    in_loc = (q_pos_offs >= k_offs) & (q_pos_offs <= k_offs + LOCAL_WINDOW)
+                    col_ok = (k_offs >= GLOBAL_WINDOW) & kv_valid
+                    mask = in_loc & (q_valid & col_ok)
+                else:
+                    mask = ((q_pos_offs >= k_offs) & (q_pos_offs <= k_offs + LOCAL_WINDOW)) & (q_valid & kv_valid)
+                cur_q = tl.make_block_ptr(
+                    base=q_ptr + q_start * stride_qt + q_head_id * stride_qh,
+                    shape=(q_seq_len, HEAD_DIM), strides=(stride_qt, stride_qd),
+                    offsets=(q_block_start.to(tl.int32), 0), block_shape=(BLOCK_M, BLOCK_D), order=(1, 0),
+                )
+                cur_do = tl.make_block_ptr(
+                    base=do_ptr + q_start * stride_dot + q_head_id * stride_doh,
+                    shape=(q_seq_len, HEAD_DIM), strides=(stride_dot, stride_dod),
+                    offsets=(q_block_start.to(tl.int32), 0), block_shape=(BLOCK_M, BLOCK_D), order=(1, 0),
+                )
+                cur_delta = tl.load(delta_i_ptr + q_offs * stride_delta_t, mask=q_offs < q_seq_len, other=0.0)
+                cur_lse = tl.load(lse_i_ptr + q_offs * stride_lse_t, mask=q_offs < q_seq_len, other=0.0)
+                dk, dv = _m13_bwd_dkdv_block(
+                    dk, dv, cur_delta, cur_lse, cur_q, cur_do,
+                    cur_k_block, cur_v_block, mask, scale, USE_TILE_MIX_HINT,
+                )
+
+        tl.extra.cann.extension.compile_hint(dv, "matmul_at_least_once")
+        tl.extra.cann.extension.compile_hint(dk, "matmul_at_least_once")
+
+        if HAS_PARTIAL_WS:
+            if out_mode == 1:
+                ws_off = b_id * stride_p_b + hkv * stride_p_h + out_slot * stride_p_s
+                tl.store(
+                    tl.make_block_ptr(
+                        base=partial_dv_ptr + ws_off, shape=(BLOCK_N, HEAD_DIM),
+                        strides=(stride_p_n, stride_p_d), offsets=(0, 0),
+                        block_shape=(BLOCK_N, BLOCK_D), order=(1, 0),
+                    ),
+                    dv, boundary_check=(0, 1),
+                )
+                tl.store(
+                    tl.make_block_ptr(
+                        base=partial_dk_ptr + ws_off, shape=(BLOCK_N, HEAD_DIM),
+                        strides=(stride_p_n, stride_p_d), offsets=(0, 0),
+                        block_shape=(BLOCK_N, BLOCK_D), order=(1, 0),
+                    ),
+                    dk, boundary_check=(0, 1),
+                )
+            else:
+                tl.store(
+                    tl.make_block_ptr(
+                        base=dv_ptr + kv_start * stride_dvt + hkv * stride_dvh,
+                        shape=(kv_seq_len, HEAD_DIM), strides=(stride_dvt, stride_dvd),
+                        offsets=(kv_block_start.to(tl.int32), 0), block_shape=(BLOCK_N, BLOCK_D), order=(1, 0),
+                    ),
+                    dv.to(dv_ptr.type.element_ty), boundary_check=(0, 1),
+                )
+                tl.store(
+                    tl.make_block_ptr(
+                        base=dk_ptr + kv_start * stride_dkt + hkv * stride_dkh,
+                        shape=(kv_seq_len, HEAD_DIM), strides=(stride_dkt, stride_dkd),
+                        offsets=(kv_block_start.to(tl.int32), 0), block_shape=(BLOCK_N, BLOCK_D), order=(1, 0),
+                    ),
+                    dk.to(dk_ptr.type.element_ty), boundary_check=(0, 1),
+                )
         else:
-            q_head_id = q_head_rpt + hkv * (NUM_Q_HEADS // NUM_KV_HEADS)
-
-        lse_i_ptr = lse_ptr + q_head_id * stride_lse_h + q_start * stride_lse_t
-        delta_i_ptr = delta_ptr + q_head_id * stride_delta_h + q_start * stride_delta_t
-
-        # Segment 1: p_top (top diagonal, or S1 local+sink overlap)
-        for q_block_id in range(p_top_beg, p_top_end):
-            q_block_start = q_block_id * BLOCK_M
-            q_offs = q_block_start + tl.arange(0, BLOCK_M)
-            q_pos_offs = (q_offs + kv_computed_len)[:, None]
-            q_valid = q_offs[:, None] < q_seq_len
-            if IS_GW_COL:
-                band = (q_pos_offs <= k_offs + LOCAL_WINDOW) | (k_offs < GLOBAL_WINDOW)
-                mask = (q_pos_offs >= k_offs) & (band & (q_valid & kv_valid))
-            elif EXCLUDE_SINK_BAND:
-                in_loc = (q_pos_offs >= k_offs) & (q_pos_offs <= k_offs + LOCAL_WINDOW)
-                col_ok = (k_offs >= GLOBAL_WINDOW) & kv_valid
-                mask = in_loc & (q_valid & col_ok)
-            else:
-                mask = ((q_pos_offs >= k_offs) & (q_pos_offs <= k_offs + LOCAL_WINDOW)) & (q_valid & kv_valid)
-            cur_q = tl.make_block_ptr(
-                base=q_ptr + q_start * stride_qt + q_head_id * stride_qh,
-                shape=(q_seq_len, HEAD_DIM), strides=(stride_qt, stride_qd),
-                offsets=(q_block_start.to(tl.int32), 0), block_shape=(BLOCK_M, BLOCK_D), order=(1, 0),
+            tl.store(
+                tl.make_block_ptr(
+                    base=dv_ptr + kv_start * stride_dvt + hkv * stride_dvh,
+                    shape=(kv_seq_len, HEAD_DIM), strides=(stride_dvt, stride_dvd),
+                    offsets=(kv_block_start.to(tl.int32), 0), block_shape=(BLOCK_N, BLOCK_D), order=(1, 0),
+                ),
+                dv.to(dv_ptr.type.element_ty), boundary_check=(0, 1),
             )
-            cur_do = tl.make_block_ptr(
-                base=do_ptr + q_start * stride_dot + q_head_id * stride_doh,
-                shape=(q_seq_len, HEAD_DIM), strides=(stride_dot, stride_dod),
-                offsets=(q_block_start.to(tl.int32), 0), block_shape=(BLOCK_M, BLOCK_D), order=(1, 0),
+            tl.store(
+                tl.make_block_ptr(
+                    base=dk_ptr + kv_start * stride_dkt + hkv * stride_dkh,
+                    shape=(kv_seq_len, HEAD_DIM), strides=(stride_dkt, stride_dkd),
+                    offsets=(kv_block_start.to(tl.int32), 0), block_shape=(BLOCK_N, BLOCK_D), order=(1, 0),
+                ),
+                dk.to(dk_ptr.type.element_ty), boundary_check=(0, 1),
             )
-            cur_delta = tl.load(delta_i_ptr + q_offs * stride_delta_t, mask=q_offs < q_seq_len, other=0.0)
-            cur_lse = tl.load(lse_i_ptr + q_offs * stride_lse_t, mask=q_offs < q_seq_len, other=0.0)
-            dk, dv = _m13_bwd_dkdv_block(
-                dk, dv, cur_delta, cur_lse, cur_q, cur_do,
-                cur_k_block, cur_v_block, mask, scale, USE_TILE_MIX_HINT,
-            )
-
-        # Segment 2: full interior (mask=True for local, or hoisted 1D sink mask for S1 pure-sink slices)
-        for q_block_id in range(f_beg, f_end):
-            q_block_start = q_block_id * BLOCK_M
-            q_offs = q_block_start + tl.arange(0, BLOCK_M)
-            cur_q = tl.make_block_ptr(
-                base=q_ptr + q_start * stride_qt + q_head_id * stride_qh,
-                shape=(q_seq_len, HEAD_DIM), strides=(stride_qt, stride_qd),
-                offsets=(q_block_start.to(tl.int32), 0), block_shape=(BLOCK_M, BLOCK_D), order=(1, 0),
-            )
-            cur_do = tl.make_block_ptr(
-                base=do_ptr + q_start * stride_dot + q_head_id * stride_doh,
-                shape=(q_seq_len, HEAD_DIM), strides=(stride_dot, stride_dod),
-                offsets=(q_block_start.to(tl.int32), 0), block_shape=(BLOCK_M, BLOCK_D), order=(1, 0),
-            )
-            cur_delta = tl.load(delta_i_ptr + q_offs * stride_delta_t, mask=q_offs < q_seq_len, other=0.0)
-            cur_lse = tl.load(lse_i_ptr + q_offs * stride_lse_t, mask=q_offs < q_seq_len, other=0.0)
-            if IS_GW_COL:
-                dk, dv = _m13_bwd_dkdv_block(
-                    dk, dv, cur_delta, cur_lse, cur_q, cur_do,
-                    cur_k_block, cur_v_block, sink_2d_mask, scale, USE_TILE_MIX_HINT,
-                )
-            else:
-                dk, dv = _m13_bwd_dkdv_block(
-                    dk, dv, cur_delta, cur_lse, cur_q, cur_do,
-                    cur_k_block, cur_v_block, True, scale, USE_TILE_MIX_HINT,
-                )
-
-        # Segment 3: p_bot (bottom anti-diag / OOB Q/KV tail)
-        for q_block_id in range(p_bot_beg, p_bot_end):
-            q_block_start = q_block_id * BLOCK_M
-            q_offs = q_block_start + tl.arange(0, BLOCK_M)
-            q_pos_offs = (q_offs + kv_computed_len)[:, None]
-            q_valid = q_offs[:, None] < q_seq_len
-            if IS_GW_COL:
-                band = (q_pos_offs <= k_offs + LOCAL_WINDOW) | (k_offs < GLOBAL_WINDOW)
-                mask = (q_pos_offs >= k_offs) & (band & (q_valid & kv_valid))
-            elif EXCLUDE_SINK_BAND:
-                in_loc = (q_pos_offs >= k_offs) & (q_pos_offs <= k_offs + LOCAL_WINDOW)
-                col_ok = (k_offs >= GLOBAL_WINDOW) & kv_valid
-                mask = in_loc & (q_valid & col_ok)
-            else:
-                mask = ((q_pos_offs >= k_offs) & (q_pos_offs <= k_offs + LOCAL_WINDOW)) & (q_valid & kv_valid)
-            cur_q = tl.make_block_ptr(
-                base=q_ptr + q_start * stride_qt + q_head_id * stride_qh,
-                shape=(q_seq_len, HEAD_DIM), strides=(stride_qt, stride_qd),
-                offsets=(q_block_start.to(tl.int32), 0), block_shape=(BLOCK_M, BLOCK_D), order=(1, 0),
-            )
-            cur_do = tl.make_block_ptr(
-                base=do_ptr + q_start * stride_dot + q_head_id * stride_doh,
-                shape=(q_seq_len, HEAD_DIM), strides=(stride_dot, stride_dod),
-                offsets=(q_block_start.to(tl.int32), 0), block_shape=(BLOCK_M, BLOCK_D), order=(1, 0),
-            )
-            cur_delta = tl.load(delta_i_ptr + q_offs * stride_delta_t, mask=q_offs < q_seq_len, other=0.0)
-            cur_lse = tl.load(lse_i_ptr + q_offs * stride_lse_t, mask=q_offs < q_seq_len, other=0.0)
-            dk, dv = _m13_bwd_dkdv_block(
-                dk, dv, cur_delta, cur_lse, cur_q, cur_do,
-                cur_k_block, cur_v_block, mask, scale, USE_TILE_MIX_HINT,
-            )
-
-    tl.extra.cann.extension.compile_hint(dv, "matmul_at_least_once")
-    tl.extra.cann.extension.compile_hint(dk, "matmul_at_least_once")
-
-    if HAS_PARTIAL_WS and out_mode == 1:
-        ws_off = b_id * stride_p_b + hkv * stride_p_h + out_slot * stride_p_s
-        tl.store(
-            tl.make_block_ptr(
-                base=partial_dv_ptr + ws_off, shape=(BLOCK_N, HEAD_DIM),
-                strides=(stride_p_n, stride_p_d), offsets=(0, 0),
-                block_shape=(BLOCK_N, BLOCK_D), order=(1, 0),
-            ),
-            dv, boundary_check=(0, 1),
-        )
-        tl.store(
-            tl.make_block_ptr(
-                base=partial_dk_ptr + ws_off, shape=(BLOCK_N, HEAD_DIM),
-                strides=(stride_p_n, stride_p_d), offsets=(0, 0),
-                block_shape=(BLOCK_N, BLOCK_D), order=(1, 0),
-            ),
-            dk, boundary_check=(0, 1),
-        )
-    else:
-        tl.store(
-            tl.make_block_ptr(
-                base=dv_ptr + kv_start * stride_dvt + hkv * stride_dvh,
-                shape=(kv_seq_len, HEAD_DIM), strides=(stride_dvt, stride_dvd),
-                offsets=(kv_block_start.to(tl.int32), 0), block_shape=(BLOCK_N, BLOCK_D), order=(1, 0),
-            ),
-            dv.to(dv_ptr.type.element_ty), boundary_check=(0, 1),
-        )
-        tl.store(
-            tl.make_block_ptr(
-                base=dk_ptr + kv_start * stride_dkt + hkv * stride_dkh,
-                shape=(kv_seq_len, HEAD_DIM), strides=(stride_dkt, stride_dkd),
-                offsets=(kv_block_start.to(tl.int32), 0), block_shape=(BLOCK_N, BLOCK_D), order=(1, 0),
-            ),
-            dk.to(dk_ptr.type.element_ty), boundary_check=(0, 1),
-        )
 
 
 @triton.jit
@@ -716,129 +726,131 @@ def _m13_exec_dkdv_narrow_sink(
 ):
     """S2 Channel B narrow-sink micro-task: [0, G) with BLOCK_N_SINK in {16, 32}."""
     sk_start = sink_col * BLOCK_N_SINK
-    if sk_start >= min(GLOBAL_WINDOW, kv_seq_len):
-        return
+    if sk_start < min(GLOBAL_WINDOW, kv_seq_len):
+        cur_k = tl.load(
+            tl.make_block_ptr(
+                base=k_ptr + kv_start * stride_kt + hkv * stride_kh,
+                shape=(kv_seq_len, HEAD_DIM), strides=(stride_kt, stride_kd),
+                offsets=(sk_start.to(tl.int32), 0), block_shape=(BLOCK_N_SINK, BLOCK_D), order=(1, 0),
+            ),
+            boundary_check=(0, 1), padding_option="zero",
+        )
+        cur_v = tl.load(
+            tl.make_block_ptr(
+                base=v_ptr + kv_start * stride_vt + hkv * stride_vh,
+                shape=(kv_seq_len, HEAD_DIM), strides=(stride_vt, stride_vd),
+                offsets=(sk_start.to(tl.int32), 0), block_shape=(BLOCK_N_SINK, BLOCK_D), order=(1, 0),
+            ),
+            boundary_check=(0, 1), padding_option="zero",
+        )
 
-    cur_k = tl.load(
-        tl.make_block_ptr(
-            base=k_ptr + kv_start * stride_kt + hkv * stride_kh,
-            shape=(kv_seq_len, HEAD_DIM), strides=(stride_kt, stride_kd),
-            offsets=(sk_start.to(tl.int32), 0), block_shape=(BLOCK_N_SINK, BLOCK_D), order=(1, 0),
-        ),
-        boundary_check=(0, 1), padding_option="zero",
-    )
-    cur_v = tl.load(
-        tl.make_block_ptr(
-            base=v_ptr + kv_start * stride_vt + hkv * stride_vh,
-            shape=(kv_seq_len, HEAD_DIM), strides=(stride_vt, stride_vd),
-            offsets=(sk_start.to(tl.int32), 0), block_shape=(BLOCK_N_SINK, BLOCK_D), order=(1, 0),
-        ),
-        boundary_check=(0, 1), padding_option="zero",
-    )
+        dk = tl.zeros((BLOCK_N_SINK, HEAD_DIM), dtype=tl.float32)
+        dv = tl.zeros((BLOCK_N_SINK, HEAD_DIM), dtype=tl.float32)
+        sk_offs = (sk_start + tl.arange(0, BLOCK_N_SINK))[None, :]
+        sk_valid = sk_offs < min(GLOBAL_WINDOW, kv_seq_len)
 
-    dk = tl.zeros((BLOCK_N_SINK, HEAD_DIM), dtype=tl.float32)
-    dv = tl.zeros((BLOCK_N_SINK, HEAD_DIM), dtype=tl.float32)
-    sk_offs = (sk_start + tl.arange(0, BLOCK_N_SINK))[None, :]
-    sk_valid = sk_offs < min(GLOBAL_WINDOW, kv_seq_len)
+        # Partition [q_slice_beg, q_slice_end) into (p_top, f_mid, p_bot)
+        full_q_floor = min(sk_start + BLOCK_N_SINK, GLOBAL_WINDOW) - 1 - kv_computed_len
+        f_beg = min(q_slice_end, max(q_slice_beg, tl.cdiv(max(full_q_floor, 0), BLOCK_M)))
+        f_end = max(f_beg, min(q_slice_end, q_seq_len // BLOCK_M))
+        p_top_beg, p_top_end = q_slice_beg, f_beg
+        p_bot_beg, p_bot_end = f_end, q_slice_end
 
-    # Partition [q_slice_beg, q_slice_end) into (p_top, f_mid, p_bot)
-    full_q_floor = min(sk_start + BLOCK_N_SINK, GLOBAL_WINDOW) - 1 - kv_computed_len
-    f_beg = min(q_slice_end, max(q_slice_beg, tl.cdiv(max(full_q_floor, 0), BLOCK_M)))
-    f_end = max(f_beg, min(q_slice_end, q_seq_len // BLOCK_M))
-    p_top_beg, p_top_end = q_slice_beg, f_beg
-    p_bot_beg, p_bot_end = f_end, q_slice_end
+        sink_col_2d = tl.broadcast_to(sk_valid, (BLOCK_M, BLOCK_N_SINK))
+        FULL_COL_ALIGNED: tl.constexpr = (GLOBAL_WINDOW % BLOCK_N_SINK) == 0
 
-    sink_col_2d = tl.broadcast_to(sk_valid, (BLOCK_M, BLOCK_N_SINK))
-    FULL_COL_ALIGNED: tl.constexpr = (GLOBAL_WINDOW % BLOCK_N_SINK) == 0
+        for q_head_rpt in range(NUM_Q_HEADS // NUM_KV_HEADS):
+            if GQA_INTERLEAVE:
+                q_head_id = NUM_KV_HEADS * q_head_rpt + hkv
+            else:
+                q_head_id = q_head_rpt + hkv * (NUM_Q_HEADS // NUM_KV_HEADS)
 
-    for q_head_rpt in range(NUM_Q_HEADS // NUM_KV_HEADS):
-        if GQA_INTERLEAVE:
-            q_head_id = NUM_KV_HEADS * q_head_rpt + hkv
-        else:
-            q_head_id = q_head_rpt + hkv * (NUM_Q_HEADS // NUM_KV_HEADS)
+            lse_i_ptr = lse_ptr + q_head_id * stride_lse_h + q_start * stride_lse_t
+            delta_i_ptr = delta_ptr + q_head_id * stride_delta_h + q_start * stride_delta_t
 
-        lse_i_ptr = lse_ptr + q_head_id * stride_lse_h + q_start * stride_lse_t
-        delta_i_ptr = delta_ptr + q_head_id * stride_delta_h + q_start * stride_delta_t
+            for q_block_id in range(p_top_beg, p_top_end):
+                q_block_start = q_block_id * BLOCK_M
+                q_offs = q_block_start + tl.arange(0, BLOCK_M)
+                q_pos_offs = (q_offs + kv_computed_len)[:, None]
+                mask = (q_pos_offs >= sk_offs) & ((q_offs[:, None] < q_seq_len) & sk_valid)
+                cur_q = tl.make_block_ptr(
+                    base=q_ptr + q_start * stride_qt + q_head_id * stride_qh,
+                    shape=(q_seq_len, HEAD_DIM), strides=(stride_qt, stride_qd),
+                    offsets=(q_block_start.to(tl.int32), 0), block_shape=(BLOCK_M, BLOCK_D), order=(1, 0),
+                )
+                cur_do = tl.make_block_ptr(
+                    base=do_ptr + q_start * stride_dot + q_head_id * stride_doh,
+                    shape=(q_seq_len, HEAD_DIM), strides=(stride_dot, stride_dod),
+                    offsets=(q_block_start.to(tl.int32), 0), block_shape=(BLOCK_M, BLOCK_D), order=(1, 0),
+                )
+                cur_delta = tl.load(delta_i_ptr + q_offs * stride_delta_t, mask=q_offs < q_seq_len, other=0.0)
+                cur_lse = tl.load(lse_i_ptr + q_offs * stride_lse_t, mask=q_offs < q_seq_len, other=0.0)
+                dk, dv = _m13_bwd_dkdv_block(
+                    dk, dv, cur_delta, cur_lse, cur_q, cur_do, cur_k, cur_v, mask, scale, USE_TILE_MIX_HINT
+                )
 
-        for q_block_id in range(p_top_beg, p_top_end):
-            q_block_start = q_block_id * BLOCK_M
-            q_offs = q_block_start + tl.arange(0, BLOCK_M)
-            q_pos_offs = (q_offs + kv_computed_len)[:, None]
-            mask = (q_pos_offs >= sk_offs) & ((q_offs[:, None] < q_seq_len) & sk_valid)
-            cur_q = tl.make_block_ptr(
-                base=q_ptr + q_start * stride_qt + q_head_id * stride_qh,
-                shape=(q_seq_len, HEAD_DIM), strides=(stride_qt, stride_qd),
-                offsets=(q_block_start.to(tl.int32), 0), block_shape=(BLOCK_M, BLOCK_D), order=(1, 0),
-            )
-            cur_do = tl.make_block_ptr(
-                base=do_ptr + q_start * stride_dot + q_head_id * stride_doh,
-                shape=(q_seq_len, HEAD_DIM), strides=(stride_dot, stride_dod),
-                offsets=(q_block_start.to(tl.int32), 0), block_shape=(BLOCK_M, BLOCK_D), order=(1, 0),
-            )
-            cur_delta = tl.load(delta_i_ptr + q_offs * stride_delta_t, mask=q_offs < q_seq_len, other=0.0)
-            cur_lse = tl.load(lse_i_ptr + q_offs * stride_lse_t, mask=q_offs < q_seq_len, other=0.0)
-            dk, dv = _m13_bwd_dkdv_block(
-                dk, dv, cur_delta, cur_lse, cur_q, cur_do, cur_k, cur_v, mask, scale, USE_TILE_MIX_HINT
-            )
+            for q_block_id in range(f_beg, f_end):
+                q_block_start = q_block_id * BLOCK_M
+                q_offs = q_block_start + tl.arange(0, BLOCK_M)
+                cur_q = tl.make_block_ptr(
+                    base=q_ptr + q_start * stride_qt + q_head_id * stride_qh,
+                    shape=(q_seq_len, HEAD_DIM), strides=(stride_qt, stride_qd),
+                    offsets=(q_block_start.to(tl.int32), 0), block_shape=(BLOCK_M, BLOCK_D), order=(1, 0),
+                )
+                cur_do = tl.make_block_ptr(
+                    base=do_ptr + q_start * stride_dot + q_head_id * stride_doh,
+                    shape=(q_seq_len, HEAD_DIM), strides=(stride_dot, stride_dod),
+                    offsets=(q_block_start.to(tl.int32), 0), block_shape=(BLOCK_M, BLOCK_D), order=(1, 0),
+                )
+                cur_delta = tl.load(delta_i_ptr + q_offs * stride_delta_t, mask=q_offs < q_seq_len, other=0.0)
+                cur_lse = tl.load(lse_i_ptr + q_offs * stride_lse_t, mask=q_offs < q_seq_len, other=0.0)
+                if FULL_COL_ALIGNED:
+                    dk, dv = _m13_bwd_dkdv_block(
+                        dk, dv, cur_delta, cur_lse, cur_q, cur_do, cur_k, cur_v, True, scale, USE_TILE_MIX_HINT
+                    )
+                else:
+                    dk, dv = _m13_bwd_dkdv_block(
+                        dk, dv, cur_delta, cur_lse, cur_q, cur_do, cur_k, cur_v, sink_col_2d, scale, USE_TILE_MIX_HINT
+                    )
 
-        for q_block_id in range(f_beg, f_end):
-            q_block_start = q_block_id * BLOCK_M
-            q_offs = q_block_start + tl.arange(0, BLOCK_M)
-            cur_q = tl.make_block_ptr(
-                base=q_ptr + q_start * stride_qt + q_head_id * stride_qh,
-                shape=(q_seq_len, HEAD_DIM), strides=(stride_qt, stride_qd),
-                offsets=(q_block_start.to(tl.int32), 0), block_shape=(BLOCK_M, BLOCK_D), order=(1, 0),
-            )
-            cur_do = tl.make_block_ptr(
-                base=do_ptr + q_start * stride_dot + q_head_id * stride_doh,
-                shape=(q_seq_len, HEAD_DIM), strides=(stride_dot, stride_dod),
-                offsets=(q_block_start.to(tl.int32), 0), block_shape=(BLOCK_M, BLOCK_D), order=(1, 0),
-            )
-            cur_delta = tl.load(delta_i_ptr + q_offs * stride_delta_t, mask=q_offs < q_seq_len, other=0.0)
-            cur_lse = tl.load(lse_i_ptr + q_offs * stride_lse_t, mask=q_offs < q_seq_len, other=0.0)
-            mid_mask = True if FULL_COL_ALIGNED else sink_col_2d
-            dk, dv = _m13_bwd_dkdv_block(
-                dk, dv, cur_delta, cur_lse, cur_q, cur_do, cur_k, cur_v, mid_mask, scale, USE_TILE_MIX_HINT
-            )
+            for q_block_id in range(p_bot_beg, p_bot_end):
+                q_block_start = q_block_id * BLOCK_M
+                q_offs = q_block_start + tl.arange(0, BLOCK_M)
+                q_pos_offs = (q_offs + kv_computed_len)[:, None]
+                mask = (q_pos_offs >= sk_offs) & ((q_offs[:, None] < q_seq_len) & sk_valid)
+                cur_q = tl.make_block_ptr(
+                    base=q_ptr + q_start * stride_qt + q_head_id * stride_qh,
+                    shape=(q_seq_len, HEAD_DIM), strides=(stride_qt, stride_qd),
+                    offsets=(q_block_start.to(tl.int32), 0), block_shape=(BLOCK_M, BLOCK_D), order=(1, 0),
+                )
+                cur_do = tl.make_block_ptr(
+                    base=do_ptr + q_start * stride_dot + q_head_id * stride_doh,
+                    shape=(q_seq_len, HEAD_DIM), strides=(stride_dot, stride_dod),
+                    offsets=(q_block_start.to(tl.int32), 0), block_shape=(BLOCK_M, BLOCK_D), order=(1, 0),
+                )
+                cur_delta = tl.load(delta_i_ptr + q_offs * stride_delta_t, mask=q_offs < q_seq_len, other=0.0)
+                cur_lse = tl.load(lse_i_ptr + q_offs * stride_lse_t, mask=q_offs < q_seq_len, other=0.0)
+                dk, dv = _m13_bwd_dkdv_block(
+                    dk, dv, cur_delta, cur_lse, cur_q, cur_do, cur_k, cur_v, mask, scale, USE_TILE_MIX_HINT
+                )
 
-        for q_block_id in range(p_bot_beg, p_bot_end):
-            q_block_start = q_block_id * BLOCK_M
-            q_offs = q_block_start + tl.arange(0, BLOCK_M)
-            q_pos_offs = (q_offs + kv_computed_len)[:, None]
-            mask = (q_pos_offs >= sk_offs) & ((q_offs[:, None] < q_seq_len) & sk_valid)
-            cur_q = tl.make_block_ptr(
-                base=q_ptr + q_start * stride_qt + q_head_id * stride_qh,
-                shape=(q_seq_len, HEAD_DIM), strides=(stride_qt, stride_qd),
-                offsets=(q_block_start.to(tl.int32), 0), block_shape=(BLOCK_M, BLOCK_D), order=(1, 0),
-            )
-            cur_do = tl.make_block_ptr(
-                base=do_ptr + q_start * stride_dot + q_head_id * stride_doh,
-                shape=(q_seq_len, HEAD_DIM), strides=(stride_dot, stride_dod),
-                offsets=(q_block_start.to(tl.int32), 0), block_shape=(BLOCK_M, BLOCK_D), order=(1, 0),
-            )
-            cur_delta = tl.load(delta_i_ptr + q_offs * stride_delta_t, mask=q_offs < q_seq_len, other=0.0)
-            cur_lse = tl.load(lse_i_ptr + q_offs * stride_lse_t, mask=q_offs < q_seq_len, other=0.0)
-            dk, dv = _m13_bwd_dkdv_block(
-                dk, dv, cur_delta, cur_lse, cur_q, cur_do, cur_k, cur_v, mask, scale, USE_TILE_MIX_HINT
-            )
-
-    ws_off = b_id * stride_s_b + hkv * stride_s_h + out_slot * stride_s_s
-    tl.store(
-        tl.make_block_ptr(
-            base=sink_dv_ptr + ws_off, shape=(BLOCK_N_SINK, HEAD_DIM),
-            strides=(stride_s_n, stride_s_d), offsets=(0, 0),
-            block_shape=(BLOCK_N_SINK, BLOCK_D), order=(1, 0),
-        ),
-        dv, boundary_check=(0, 1),
-    )
-    tl.store(
-        tl.make_block_ptr(
-            base=sink_dk_ptr + ws_off, shape=(BLOCK_N_SINK, HEAD_DIM),
-            strides=(stride_s_n, stride_s_d), offsets=(0, 0),
-            block_shape=(BLOCK_N_SINK, BLOCK_D), order=(1, 0),
-        ),
-        dk, boundary_check=(0, 1),
-    )
+        ws_off = b_id * stride_s_b + hkv * stride_s_h + out_slot * stride_s_s
+        tl.store(
+            tl.make_block_ptr(
+                base=sink_dv_ptr + ws_off, shape=(BLOCK_N_SINK, HEAD_DIM),
+                strides=(stride_s_n, stride_s_d), offsets=(0, 0),
+                block_shape=(BLOCK_N_SINK, BLOCK_D), order=(1, 0),
+            ),
+            dv, boundary_check=(0, 1),
+        )
+        tl.store(
+            tl.make_block_ptr(
+                base=sink_dk_ptr + ws_off, shape=(BLOCK_N_SINK, HEAD_DIM),
+                strides=(stride_s_n, stride_s_d), offsets=(0, 0),
+                block_shape=(BLOCK_N_SINK, BLOCK_D), order=(1, 0),
+            ),
+            dk, boundary_check=(0, 1),
+        )
 
 
 # ---------------------------------------------------------------------------

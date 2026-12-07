@@ -27,6 +27,18 @@ def test_ast_and_imports():
     ]
     assert len(jit_fns) >= 12
     for fn in jit_fns:
+        def _check_ctrl(node, in_ctrl=False):
+            for ch in ast.iter_child_nodes(node):
+                if isinstance(ch, (ast.If, ast.For, ast.While)):
+                    _check_ctrl(ch, True)
+                elif isinstance(ch, (ast.Return, ast.Continue, ast.Break)) and (
+                    in_ctrl or not isinstance(ch, ast.Return)
+                ):
+                    raise AssertionError(f"Unsupported {type(ch).__name__} inside control flow in {fn.name}:{ch.lineno}")
+                else:
+                    _check_ctrl(ch, in_ctrl)
+
+        _check_ctrl(fn, False)
         for sub in ast.walk(fn):
             if isinstance(sub, ast.BoolOp):
                 assert len(sub.values) <= 2, f"Chained BoolOp in {fn.name} line {sub.lineno}"

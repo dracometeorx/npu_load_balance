@@ -48,8 +48,6 @@ def _m12_acc_fwd_MxN(
     BLOCK_D: tl.constexpr,
     USE_TILE_MIX_HINT: tl.constexpr,
 ):
-    if mask is False:
-        return acc_ptr, l_i, m_i
     k = tl.load(K_block_ptr, boundary_check=(0, 1), padding_option="zero")
     k_T = tl.trans(k)
     qk = tl.dot(q, k_T)
@@ -92,8 +90,6 @@ def _m12_single_block_bwd_dkdv(
     BLOCK_D: tl.constexpr,
     USE_TILE_MIX_HINT: tl.constexpr,
 ):
-    if mask is False:
-        return dk_ptr, dv_ptr
     q = tl.load(Q_block_ptr, boundary_check=(0, 1), padding_option="zero")
     k_T = tl.trans(k)
     qk = tl.dot(q, k_T) * qk_scale
@@ -132,8 +128,6 @@ def _m12_single_block_bwd_dq(
     BLOCK_D: tl.constexpr,
     USE_TILE_MIX_HINT: tl.constexpr,
 ):
-    if mask is False:
-        return dq_ptr
     k = tl.load(K_block_ptr, boundary_check=(0, 1), padding_option="zero")
     k_T = tl.trans(k)
     qk = tl.dot(q, k_T) * qk_scale
@@ -505,175 +499,194 @@ def _m12_exec_dkdv_task(
     kv_block_start = kv_col * BLOCK_N
     kv_block_end = min(kv_block_start + BLOCK_N, kv_seq_len)
     kv_block_len = kv_block_end - kv_block_start
-    if kv_block_len <= 0:
-        return
+    if kv_block_len > 0:
+        cur_k_block_ptr = tl.make_block_ptr(
+            base=k_ptr + kv_start * stride_kt + hkv * stride_kh,
+            shape=(kv_seq_len, HEAD_DIM),
+            strides=(stride_kt, stride_kd),
+            offsets=(kv_block_start.to(tl.int32), 0),
+            block_shape=(BLOCK_N, BLOCK_D),
+            order=(1, 0),
+        )
+        cur_k_block = tl.load(cur_k_block_ptr, boundary_check=(0, 1), padding_option="zero")
 
-    cur_k_block_ptr = tl.make_block_ptr(
-        base=k_ptr + kv_start * stride_kt + hkv * stride_kh,
-        shape=(kv_seq_len, HEAD_DIM),
-        strides=(stride_kt, stride_kd),
-        offsets=(kv_block_start.to(tl.int32), 0),
-        block_shape=(BLOCK_N, BLOCK_D),
-        order=(1, 0),
-    )
-    cur_k_block = tl.load(cur_k_block_ptr, boundary_check=(0, 1), padding_option="zero")
+        cur_v_block_ptr = tl.make_block_ptr(
+            base=v_ptr + kv_start * stride_vt + hkv * stride_vh,
+            shape=(kv_seq_len, HEAD_DIM),
+            strides=(stride_vt, stride_vd),
+            offsets=(kv_block_start.to(tl.int32), 0),
+            block_shape=(BLOCK_N, BLOCK_D),
+            order=(1, 0),
+        )
+        cur_v_block = tl.load(cur_v_block_ptr, boundary_check=(0, 1), padding_option="zero")
 
-    cur_v_block_ptr = tl.make_block_ptr(
-        base=v_ptr + kv_start * stride_vt + hkv * stride_vh,
-        shape=(kv_seq_len, HEAD_DIM),
-        strides=(stride_vt, stride_vd),
-        offsets=(kv_block_start.to(tl.int32), 0),
-        block_shape=(BLOCK_N, BLOCK_D),
-        order=(1, 0),
-    )
-    cur_v_block = tl.load(cur_v_block_ptr, boundary_check=(0, 1), padding_option="zero")
+        dk = tl.zeros((BLOCK_N, HEAD_DIM), dtype=tl.float32)
+        dv = tl.zeros((BLOCK_N, HEAD_DIM), dtype=tl.float32)
+        k_offs = (kv_block_start + tl.arange(0, BLOCK_N))[None, :]
+        kv_valid_mask = k_offs < kv_seq_len
 
-    dk = tl.zeros((BLOCK_N, HEAD_DIM), dtype=tl.float32)
-    dv = tl.zeros((BLOCK_N, HEAD_DIM), dtype=tl.float32)
-    k_offs = (kv_block_start + tl.arange(0, BLOCK_N))[None, :]
-    kv_valid_mask = k_offs < kv_seq_len
+        for q_head_rpt in range(NUM_Q_HEADS // NUM_KV_HEADS):
+            if GQA_INTERLEAVE:
+                q_head_id = NUM_KV_HEADS * q_head_rpt + hkv
+            else:
+                q_head_id = q_head_rpt + hkv * (NUM_Q_HEADS // NUM_KV_HEADS)
 
-    for q_head_rpt in range(NUM_Q_HEADS // NUM_KV_HEADS):
-        if GQA_INTERLEAVE:
-            q_head_id = NUM_KV_HEADS * q_head_rpt + hkv
+            lse_i_ptr = lse_ptr + q_head_id * stride_lse_h + q_start * stride_lse_t
+            delta_i_ptr = delta_ptr + q_head_id * stride_delta_h + q_start * stride_delta_t
+
+            # 1. Partial top diagonal span
+            for q_block_id in range(p_top_beg, p_top_end):
+                q_block_start = q_block_id * BLOCK_M
+                q_offs = q_block_start + tl.arange(0, BLOCK_M)
+                q_pos_offs = (q_offs + kv_computed_len)[:, None]
+                mask = (q_pos_offs >= k_offs) & (q_offs[:, None] < q_seq_len) & kv_valid_mask
+                cur_q_block_ptr = tl.make_block_ptr(
+                    base=q_ptr + q_start * stride_qt + q_head_id * stride_qh,
+                    shape=(q_seq_len, HEAD_DIM),
+                    strides=(stride_qt, stride_qd),
+                    offsets=(q_block_start.to(tl.int32), 0),
+                    block_shape=(BLOCK_M, BLOCK_D),
+                    order=(1, 0),
+                )
+                cur_do_block_ptr = tl.make_block_ptr(
+                    base=do_ptr + q_start * stride_dot + q_head_id * stride_doh,
+                    shape=(q_seq_len, HEAD_DIM),
+                    strides=(stride_dot, stride_dod),
+                    offsets=(q_block_start.to(tl.int32), 0),
+                    block_shape=(BLOCK_M, BLOCK_D),
+                    order=(1, 0),
+                )
+                cur_delta = tl.load(delta_i_ptr + q_offs * stride_delta_t, mask=q_offs < q_seq_len, other=0.0)
+                cur_lse = tl.load(lse_i_ptr + q_offs * stride_lse_t, mask=q_offs < q_seq_len, other=0.0)
+                dk, dv = _m12_single_block_bwd_dkdv(
+                    dk, dv, cur_delta, cur_lse, cur_q_block_ptr, cur_do_block_ptr,
+                    cur_k_block, cur_v_block, mask, scale,
+                    HEAD_DIM, BLOCK_M, BLOCK_N, BLOCK_D, USE_TILE_MIX_HINT,
+                )
+
+            # 2. Full interior span (zero mask load / zero tl.where)
+            for q_block_id in range(f_beg, f_end):
+                q_block_start = q_block_id * BLOCK_M
+                q_offs = q_block_start + tl.arange(0, BLOCK_M)
+                cur_q_block_ptr = tl.make_block_ptr(
+                    base=q_ptr + q_start * stride_qt + q_head_id * stride_qh,
+                    shape=(q_seq_len, HEAD_DIM),
+                    strides=(stride_qt, stride_qd),
+                    offsets=(q_block_start.to(tl.int32), 0),
+                    block_shape=(BLOCK_M, BLOCK_D),
+                    order=(1, 0),
+                )
+                cur_do_block_ptr = tl.make_block_ptr(
+                    base=do_ptr + q_start * stride_dot + q_head_id * stride_doh,
+                    shape=(q_seq_len, HEAD_DIM),
+                    strides=(stride_dot, stride_dod),
+                    offsets=(q_block_start.to(tl.int32), 0),
+                    block_shape=(BLOCK_M, BLOCK_D),
+                    order=(1, 0),
+                )
+                cur_delta = tl.load(delta_i_ptr + q_offs * stride_delta_t, mask=q_offs < q_seq_len, other=0.0)
+                cur_lse = tl.load(lse_i_ptr + q_offs * stride_lse_t, mask=q_offs < q_seq_len, other=0.0)
+                dk, dv = _m12_single_block_bwd_dkdv(
+                    dk, dv, cur_delta, cur_lse, cur_q_block_ptr, cur_do_block_ptr,
+                    cur_k_block, cur_v_block, True, scale,
+                    HEAD_DIM, BLOCK_M, BLOCK_N, BLOCK_D, USE_TILE_MIX_HINT,
+                )
+
+            # 3. Partial bottom tail span (guards OOB Q/KV tail e.g. L=52000 % 128 = 32)
+            for q_block_id in range(p_bot_beg, p_bot_end):
+                q_block_start = q_block_id * BLOCK_M
+                q_offs = q_block_start + tl.arange(0, BLOCK_M)
+                q_pos_offs = (q_offs + kv_computed_len)[:, None]
+                mask = (q_pos_offs >= k_offs) & (q_offs[:, None] < q_seq_len) & kv_valid_mask
+                cur_q_block_ptr = tl.make_block_ptr(
+                    base=q_ptr + q_start * stride_qt + q_head_id * stride_qh,
+                    shape=(q_seq_len, HEAD_DIM),
+                    strides=(stride_qt, stride_qd),
+                    offsets=(q_block_start.to(tl.int32), 0),
+                    block_shape=(BLOCK_M, BLOCK_D),
+                    order=(1, 0),
+                )
+                cur_do_block_ptr = tl.make_block_ptr(
+                    base=do_ptr + q_start * stride_dot + q_head_id * stride_doh,
+                    shape=(q_seq_len, HEAD_DIM),
+                    strides=(stride_dot, stride_dod),
+                    offsets=(q_block_start.to(tl.int32), 0),
+                    block_shape=(BLOCK_M, BLOCK_D),
+                    order=(1, 0),
+                )
+                cur_delta = tl.load(delta_i_ptr + q_offs * stride_delta_t, mask=q_offs < q_seq_len, other=0.0)
+                cur_lse = tl.load(lse_i_ptr + q_offs * stride_lse_t, mask=q_offs < q_seq_len, other=0.0)
+                dk, dv = _m12_single_block_bwd_dkdv(
+                    dk, dv, cur_delta, cur_lse, cur_q_block_ptr, cur_do_block_ptr,
+                    cur_k_block, cur_v_block, mask, scale,
+                    HEAD_DIM, BLOCK_M, BLOCK_N, BLOCK_D, USE_TILE_MIX_HINT,
+                )
+
+        tl.extra.cann.extension.compile_hint(dv, "matmul_at_least_once")
+        tl.extra.cann.extension.compile_hint(dk, "matmul_at_least_once")
+
+        if HAS_PARTIAL_WS:
+            if out_mode == 1:
+                ws_off = b_id * stride_p_b + hkv * stride_p_h + out_slot * stride_p_s
+                cur_pdv_block_ptr = tl.make_block_ptr(
+                    base=partial_dv_ptr + ws_off,
+                    shape=(BLOCK_N, HEAD_DIM),
+                    strides=(stride_p_n, stride_p_d),
+                    offsets=(0, 0),
+                    block_shape=(BLOCK_N, BLOCK_D),
+                    order=(1, 0),
+                )
+                tl.store(cur_pdv_block_ptr, dv, boundary_check=(0, 1))
+
+                cur_pdk_block_ptr = tl.make_block_ptr(
+                    base=partial_dk_ptr + ws_off,
+                    shape=(BLOCK_N, HEAD_DIM),
+                    strides=(stride_p_n, stride_p_d),
+                    offsets=(0, 0),
+                    block_shape=(BLOCK_N, BLOCK_D),
+                    order=(1, 0),
+                )
+                tl.store(cur_pdk_block_ptr, dk, boundary_check=(0, 1))
+            else:
+                cur_dv_block_ptr = tl.make_block_ptr(
+                    base=dv_ptr + kv_start * stride_dvt + hkv * stride_dvh,
+                    shape=(kv_seq_len, HEAD_DIM),
+                    strides=(stride_dvt, stride_dvd),
+                    offsets=(kv_block_start.to(tl.int32), 0),
+                    block_shape=(BLOCK_N, BLOCK_D),
+                    order=(1, 0),
+                )
+                tl.store(cur_dv_block_ptr, dv.to(dv_ptr.type.element_ty), boundary_check=(0, 1))
+
+                cur_dk_block_ptr = tl.make_block_ptr(
+                    base=dk_ptr + kv_start * stride_dkt + hkv * stride_dkh,
+                    shape=(kv_seq_len, HEAD_DIM),
+                    strides=(stride_dkt, stride_dkd),
+                    offsets=(kv_block_start.to(tl.int32), 0),
+                    block_shape=(BLOCK_N, BLOCK_D),
+                    order=(1, 0),
+                )
+                tl.store(cur_dk_block_ptr, dk.to(dk_ptr.type.element_ty), boundary_check=(0, 1))
         else:
-            q_head_id = q_head_rpt + hkv * (NUM_Q_HEADS // NUM_KV_HEADS)
-
-        lse_i_ptr = lse_ptr + q_head_id * stride_lse_h + q_start * stride_lse_t
-        delta_i_ptr = delta_ptr + q_head_id * stride_delta_h + q_start * stride_delta_t
-
-        # 1. Partial top diagonal span
-        for q_block_id in range(p_top_beg, p_top_end):
-            q_block_start = q_block_id * BLOCK_M
-            q_offs = q_block_start + tl.arange(0, BLOCK_M)
-            q_pos_offs = (q_offs + kv_computed_len)[:, None]
-            mask = (q_pos_offs >= k_offs) & (q_offs[:, None] < q_seq_len) & kv_valid_mask
-            cur_q_block_ptr = tl.make_block_ptr(
-                base=q_ptr + q_start * stride_qt + q_head_id * stride_qh,
-                shape=(q_seq_len, HEAD_DIM),
-                strides=(stride_qt, stride_qd),
-                offsets=(q_block_start.to(tl.int32), 0),
-                block_shape=(BLOCK_M, BLOCK_D),
+            cur_dv_block_ptr = tl.make_block_ptr(
+                base=dv_ptr + kv_start * stride_dvt + hkv * stride_dvh,
+                shape=(kv_seq_len, HEAD_DIM),
+                strides=(stride_dvt, stride_dvd),
+                offsets=(kv_block_start.to(tl.int32), 0),
+                block_shape=(BLOCK_N, BLOCK_D),
                 order=(1, 0),
             )
-            cur_do_block_ptr = tl.make_block_ptr(
-                base=do_ptr + q_start * stride_dot + q_head_id * stride_doh,
-                shape=(q_seq_len, HEAD_DIM),
-                strides=(stride_dot, stride_dod),
-                offsets=(q_block_start.to(tl.int32), 0),
-                block_shape=(BLOCK_M, BLOCK_D),
+            tl.store(cur_dv_block_ptr, dv.to(dv_ptr.type.element_ty), boundary_check=(0, 1))
+
+            cur_dk_block_ptr = tl.make_block_ptr(
+                base=dk_ptr + kv_start * stride_dkt + hkv * stride_dkh,
+                shape=(kv_seq_len, HEAD_DIM),
+                strides=(stride_dkt, stride_dkd),
+                offsets=(kv_block_start.to(tl.int32), 0),
+                block_shape=(BLOCK_N, BLOCK_D),
                 order=(1, 0),
             )
-            cur_delta = tl.load(delta_i_ptr + q_offs * stride_delta_t, mask=q_offs < q_seq_len, other=0.0)
-            cur_lse = tl.load(lse_i_ptr + q_offs * stride_lse_t, mask=q_offs < q_seq_len, other=0.0)
-            dk, dv = _m12_single_block_bwd_dkdv(
-                dk, dv, cur_delta, cur_lse, cur_q_block_ptr, cur_do_block_ptr,
-                cur_k_block, cur_v_block, mask, scale,
-                HEAD_DIM, BLOCK_M, BLOCK_N, BLOCK_D, USE_TILE_MIX_HINT,
-            )
-
-        # 2. Full interior span (zero mask load / zero tl.where)
-        for q_block_id in range(f_beg, f_end):
-            q_block_start = q_block_id * BLOCK_M
-            q_offs = q_block_start + tl.arange(0, BLOCK_M)
-            cur_q_block_ptr = tl.make_block_ptr(
-                base=q_ptr + q_start * stride_qt + q_head_id * stride_qh,
-                shape=(q_seq_len, HEAD_DIM),
-                strides=(stride_qt, stride_qd),
-                offsets=(q_block_start.to(tl.int32), 0),
-                block_shape=(BLOCK_M, BLOCK_D),
-                order=(1, 0),
-            )
-            cur_do_block_ptr = tl.make_block_ptr(
-                base=do_ptr + q_start * stride_dot + q_head_id * stride_doh,
-                shape=(q_seq_len, HEAD_DIM),
-                strides=(stride_dot, stride_dod),
-                offsets=(q_block_start.to(tl.int32), 0),
-                block_shape=(BLOCK_M, BLOCK_D),
-                order=(1, 0),
-            )
-            cur_delta = tl.load(delta_i_ptr + q_offs * stride_delta_t, mask=q_offs < q_seq_len, other=0.0)
-            cur_lse = tl.load(lse_i_ptr + q_offs * stride_lse_t, mask=q_offs < q_seq_len, other=0.0)
-            dk, dv = _m12_single_block_bwd_dkdv(
-                dk, dv, cur_delta, cur_lse, cur_q_block_ptr, cur_do_block_ptr,
-                cur_k_block, cur_v_block, True, scale,
-                HEAD_DIM, BLOCK_M, BLOCK_N, BLOCK_D, USE_TILE_MIX_HINT,
-            )
-
-        # 3. Partial bottom tail span (guards OOB Q/KV tail e.g. L=52000 % 128 = 32)
-        for q_block_id in range(p_bot_beg, p_bot_end):
-            q_block_start = q_block_id * BLOCK_M
-            q_offs = q_block_start + tl.arange(0, BLOCK_M)
-            q_pos_offs = (q_offs + kv_computed_len)[:, None]
-            mask = (q_pos_offs >= k_offs) & (q_offs[:, None] < q_seq_len) & kv_valid_mask
-            cur_q_block_ptr = tl.make_block_ptr(
-                base=q_ptr + q_start * stride_qt + q_head_id * stride_qh,
-                shape=(q_seq_len, HEAD_DIM),
-                strides=(stride_qt, stride_qd),
-                offsets=(q_block_start.to(tl.int32), 0),
-                block_shape=(BLOCK_M, BLOCK_D),
-                order=(1, 0),
-            )
-            cur_do_block_ptr = tl.make_block_ptr(
-                base=do_ptr + q_start * stride_dot + q_head_id * stride_doh,
-                shape=(q_seq_len, HEAD_DIM),
-                strides=(stride_dot, stride_dod),
-                offsets=(q_block_start.to(tl.int32), 0),
-                block_shape=(BLOCK_M, BLOCK_D),
-                order=(1, 0),
-            )
-            cur_delta = tl.load(delta_i_ptr + q_offs * stride_delta_t, mask=q_offs < q_seq_len, other=0.0)
-            cur_lse = tl.load(lse_i_ptr + q_offs * stride_lse_t, mask=q_offs < q_seq_len, other=0.0)
-            dk, dv = _m12_single_block_bwd_dkdv(
-                dk, dv, cur_delta, cur_lse, cur_q_block_ptr, cur_do_block_ptr,
-                cur_k_block, cur_v_block, mask, scale,
-                HEAD_DIM, BLOCK_M, BLOCK_N, BLOCK_D, USE_TILE_MIX_HINT,
-            )
-
-    tl.extra.cann.extension.compile_hint(dv, "matmul_at_least_once")
-    tl.extra.cann.extension.compile_hint(dk, "matmul_at_least_once")
-
-    if HAS_PARTIAL_WS and out_mode == 1:
-        ws_off = b_id * stride_p_b + hkv * stride_p_h + out_slot * stride_p_s
-        cur_pdv_block_ptr = tl.make_block_ptr(
-            base=partial_dv_ptr + ws_off,
-            shape=(BLOCK_N, HEAD_DIM),
-            strides=(stride_p_n, stride_p_d),
-            offsets=(0, 0),
-            block_shape=(BLOCK_N, BLOCK_D),
-            order=(1, 0),
-        )
-        tl.store(cur_pdv_block_ptr, dv, boundary_check=(0, 1))
-
-        cur_pdk_block_ptr = tl.make_block_ptr(
-            base=partial_dk_ptr + ws_off,
-            shape=(BLOCK_N, HEAD_DIM),
-            strides=(stride_p_n, stride_p_d),
-            offsets=(0, 0),
-            block_shape=(BLOCK_N, BLOCK_D),
-            order=(1, 0),
-        )
-        tl.store(cur_pdk_block_ptr, dk, boundary_check=(0, 1))
-    else:
-        cur_dv_block_ptr = tl.make_block_ptr(
-            base=dv_ptr + kv_start * stride_dvt + hkv * stride_dvh,
-            shape=(kv_seq_len, HEAD_DIM),
-            strides=(stride_dvt, stride_dvd),
-            offsets=(kv_block_start.to(tl.int32), 0),
-            block_shape=(BLOCK_N, BLOCK_D),
-            order=(1, 0),
-        )
-        tl.store(cur_dv_block_ptr, dv.to(dv_ptr.type.element_ty), boundary_check=(0, 1))
-
-        cur_dk_block_ptr = tl.make_block_ptr(
-            base=dk_ptr + kv_start * stride_dkt + hkv * stride_dkh,
-            shape=(kv_seq_len, HEAD_DIM),
-            strides=(stride_dkt, stride_dkd),
-            offsets=(kv_block_start.to(tl.int32), 0),
-            block_shape=(BLOCK_N, BLOCK_D),
-            order=(1, 0),
-        )
-        tl.store(cur_dk_block_ptr, dk.to(dk_ptr.type.element_ty), boundary_check=(0, 1))
+            tl.store(cur_dk_block_ptr, dk.to(dk_ptr.type.element_ty), boundary_check=(0, 1))
 
 
 # ---------------------------------------------------------------------------
