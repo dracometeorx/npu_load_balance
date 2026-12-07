@@ -679,7 +679,9 @@ def main() -> int:
         else:
             raise ValueError(args.mode)
     except Exception:
-        payload = {**meta, "passed": False, "traceback": traceback.format_exc()}
+        tb = traceback.format_exc()
+        print(tb, file=sys.stderr, flush=True)
+        payload = {**meta, "passed": False, "traceback": tb}
         rc = 1
 
     out_json = args.out if args.out.suffix == ".json" else (out_dir / f"m13_{args.mode}_summary.json")

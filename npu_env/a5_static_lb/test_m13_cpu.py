@@ -54,6 +54,33 @@ def test_ast_and_imports():
             for kw in sub.keywords:
                 assert kw.arg in allowed_cfg_kw, f"Invalid triton.Config kwarg {kw.arg!r} at line {sub.lineno}"
 
+    # Verify autotuned kernel tail placement & exact positional arg binding at every kernel[grid](...) call
+    autotune_param_pool = {"BLOCK_M", "BLOCK_N", "BLOCK_SIZE"}
+    kernel_params = {}
+    kernel_auto_tail = {}
+    for fn in jit_fns:
+        params = [a.arg for a in fn.args.args]
+        is_auto = any("autotune" in ast.dump(d) for d in fn.decorator_list)
+        auto_params = [p for p in params if p in autotune_param_pool] if is_auto else []
+        if is_auto:
+            assert auto_params and params[-len(auto_params):] == auto_params, (
+                f"Autotune params {auto_params} must be at tail of {fn.name}: {params}"
+            )
+        kernel_params[fn.name] = params
+        kernel_auto_tail[fn.name] = len(auto_params)
+
+    checked_launches = 0
+    for sub in ast.walk(tree):
+        if isinstance(sub, ast.Call) and isinstance(sub.func, ast.Subscript) and isinstance(sub.func.value, ast.Name):
+            kname = sub.func.value.id
+            if kname in kernel_params:
+                expected_pos = len(kernel_params[kname]) - kernel_auto_tail[kname]
+                assert len(sub.args) == expected_pos, (
+                    f"{kname} call at line {sub.lineno} passes {len(sub.args)} positional args, expected {expected_pos}"
+                )
+                checked_launches += 1
+    assert checked_launches >= 6, f"Expected >= 6 kernel launches, checked {checked_launches}"
+
     mod = importlib.import_module("swa_m13_sink")
     assert hasattr(mod, "swa_m13_fwd_impl")
     assert hasattr(mod, "swa_m13_bwd_impl")

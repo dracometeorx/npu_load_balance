@@ -1142,8 +1142,8 @@ def _swa_m12_causal_fwd_kernel(
     stride_vt, stride_vh, stride_vd,
     NUM_Q_HEADS: tl.constexpr, NUM_KV_HEADS: tl.constexpr,
     GQA_INTERLEAVE: tl.constexpr, HEAD_DIM: tl.constexpr, BLOCK_D: tl.constexpr,
-    OUTPUT_F32: tl.constexpr, BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr,
-    USE_TILE_MIX_HINT: tl.constexpr,
+    OUTPUT_F32: tl.constexpr, USE_TILE_MIX_HINT: tl.constexpr,
+    BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr,
 ):
     _swa_m12_causal_fwd_body(
         o_ptr, o_f32_ptr, lse_ptr, q_ptr, k_ptr, v_ptr,
@@ -1204,8 +1204,8 @@ def _swa_m12_causal_dq_kernel(
     stride_vt, stride_vh, stride_vd,
     NUM_Q_HEADS: tl.constexpr, NUM_KV_HEADS: tl.constexpr,
     GQA_INTERLEAVE: tl.constexpr, HEAD_DIM: tl.constexpr, BLOCK_D: tl.constexpr,
-    BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr,
     USE_TILE_MIX_HINT: tl.constexpr,
+    BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr,
 ):
     _swa_m12_causal_dq_body(
         dq_ptr, do_ptr, delta_ptr, lse_ptr, q_ptr, k_ptr, v_ptr,
@@ -1277,9 +1277,9 @@ def _swa_m12_causal_dkdv_kernel(
     stride_vt, stride_vh, stride_vd,
     NUM_Q_HEADS: tl.constexpr, NUM_KV_HEADS: tl.constexpr,
     GQA_INTERLEAVE: tl.constexpr, HEAD_DIM: tl.constexpr, BLOCK_D: tl.constexpr,
-    BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr,
     HAS_PARTIAL_WS: tl.constexpr, SPLIT_THRESH: tl.constexpr,
     MAX_SPLIT_COLS: tl.constexpr, USE_TILE_MIX_HINT: tl.constexpr,
+    BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr,
 ):
     _swa_m12_causal_dkdv_body(
         dk_ptr, dv_ptr, partial_dk_ptr, partial_dv_ptr,

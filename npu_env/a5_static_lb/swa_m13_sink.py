@@ -1348,8 +1348,9 @@ def _swa_m13_fwd_kernel(
     GLOBAL_WINDOW: tl.constexpr, LOCAL_WINDOW: tl.constexpr,
     NUM_Q_HEADS: tl.constexpr, NUM_KV_HEADS: tl.constexpr,
     GQA_INTERLEAVE: tl.constexpr, HEAD_DIM: tl.constexpr, BLOCK_D: tl.constexpr,
-    OUTPUT_F32: tl.constexpr, BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr,
+    OUTPUT_F32: tl.constexpr,
     SINK_MODE: tl.constexpr, BLOCK_N_SINK: tl.constexpr, USE_TILE_MIX_HINT: tl.constexpr,
+    BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr,
 ):
     _swa_m13_fwd_body(
         o_ptr, o_f32_ptr, lse_ptr, q_ptr, k_ptr, v_ptr,
@@ -1377,8 +1378,8 @@ def _swa_m13_dq_kernel(
     GLOBAL_WINDOW: tl.constexpr, LOCAL_WINDOW: tl.constexpr,
     NUM_Q_HEADS: tl.constexpr, NUM_KV_HEADS: tl.constexpr,
     GQA_INTERLEAVE: tl.constexpr, HEAD_DIM: tl.constexpr, BLOCK_D: tl.constexpr,
-    BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr,
     SINK_MODE: tl.constexpr, BLOCK_N_SINK: tl.constexpr, USE_TILE_MIX_HINT: tl.constexpr,
+    BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr,
 ):
     _swa_m13_dq_body(
         dq_ptr, do_ptr, delta_ptr, lse_ptr, q_ptr, k_ptr, v_ptr,
@@ -1413,10 +1414,10 @@ def _swa_m13_dkdv_kernel(
     GLOBAL_WINDOW: tl.constexpr, LOCAL_WINDOW: tl.constexpr,
     NUM_Q_HEADS: tl.constexpr, NUM_KV_HEADS: tl.constexpr,
     GQA_INTERLEAVE: tl.constexpr, HEAD_DIM: tl.constexpr, BLOCK_D: tl.constexpr,
-    BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr,
     SINK_MODE: tl.constexpr, BLOCK_N_SINK: tl.constexpr,
     S1_MAX_SLOTS: tl.constexpr, S2_MAX_SLOTS: tl.constexpr,
     HAS_PARTIAL_WS: tl.constexpr, USE_TILE_MIX_HINT: tl.constexpr,
+    BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr,
 ):
     _swa_m13_dkdv_body(
         dk_ptr, dv_ptr, partial_dk_ptr, partial_dv_ptr,
