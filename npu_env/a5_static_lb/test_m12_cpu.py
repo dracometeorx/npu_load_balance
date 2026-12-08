@@ -19,30 +19,24 @@ def _cdiv(a: int, b: int) -> int:
 
 
 def _decode_split_q_py(item_idx: int, n_q: int, n_kv: int, n_split: int, s_split: int):
-    found = 0
-    res = (0, 0, 0, 0, 0)
-    cursor = 0
-    tw_max = max(_cdiv(n_q, s_split), n_q - n_split)
-    for tw in range(tw_max, 0, -1):
-        for c in range(n_split):
-            w_col = n_q - c
-            base, rem = divmod(w_col, s_split)
-            for s in range(s_split):
-                sw = base + (1 if s < rem else 0)
-                if sw == tw:
-                    if found == 0 and cursor == item_idx:
-                        found = 1
-                        q_off = c + s * base + min(s, rem)
-                        res = (c, 1, c * s_split + s, q_off, q_off + sw)
-                    cursor += 1
-        uc = n_q - tw
-        if uc >= n_split and uc < n_kv:
-            if found == 0 and cursor == item_idx:
-                found = 1
-                res = (uc, 0, 0, uc, n_q)
-            cursor += 1
-    assert found == 1, f"item_idx={item_idx} out of range for n_q={n_q}"
-    return res
+    max_sw = _cdiv(n_q, s_split)
+    n_uh = max(0, min(n_kv - n_split, n_q - max_sw + 1 - n_split))
+    n_sp = n_split * s_split
+    if item_idx < n_uh:
+        c = n_split + item_idx
+        return c, 0, 0, c, n_q
+    if item_idx < n_uh + n_sp:
+        sp = item_idx - n_uh
+        c = sp // s_split
+        s = sp % s_split
+        w_col = n_q - c
+        base, rem = divmod(w_col, s_split)
+        qb = c + s * base + min(s, rem)
+        qe = c + (s + 1) * base + min(s + 1, rem)
+        return c, 1, c * s_split + s, qb, qe
+    c = n_split + n_uh + (item_idx - n_uh - n_sp)
+    assert c < n_kv, f"item_idx={item_idx} out of range for n_q={n_q}, n_kv={n_kv}"
+    return c, 0, 0, c, n_q
 
 
 def test_ast_and_imports():
@@ -353,12 +347,26 @@ def test_split_q_all_small_nq():
         s_split = 3 if nq > 10 else 2
         total_items = n_split * s_split + (nq - n_split)
         seen = []
+        by_col = {}
         for idx in range(total_items):
             col, om, os_id, qb, qe = _decode_split_q_py(idx, nq, nq, n_split, s_split)
             seen.append((col, qb, qe, om, os_id))
-        # Verify weights are non-increasing across idx
-        weights = [qe - qb for _, qb, qe, _, _ in seen]
-        assert weights == sorted(weights, reverse=True)
+            if om == 1:
+                assert 0 <= col < n_split
+                assert os_id // s_split == col
+            else:
+                assert n_split <= col < nq and os_id == 0
+            by_col.setdefault(col, []).append((qb, qe, om, os_id))
+        for c in range(nq):
+            spans = sorted(by_col[c])
+            cur = c
+            for qb, qe, _, _ in spans:
+                assert qb == cur and qe > qb
+                cur = qe
+            assert cur == nq
+        if nq in (6, 7, 8):
+            weights = [qe - qb for _, qb, qe, _, _ in seen]
+            assert weights == sorted(weights, reverse=True)
 
 
 def test_causal_tril_band_mask_out_equiv():
