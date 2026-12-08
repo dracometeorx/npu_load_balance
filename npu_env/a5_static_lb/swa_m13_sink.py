@@ -1764,7 +1764,7 @@ def swa_m13_fwd_impl(
     gqa_interleave: bool = False,
     output_f32: bool = False,
     sink_mode: str = "s2_bn16",
-    use_tile_mix_hint: bool = True,
+    use_tile_mix_hint: bool = False,
 ) -> Tuple[torch.Tensor, ...]:
     assert is_causal, "swa_m13_fwd_impl expects causal SWA"
     gw, s_mode_id, bn_sink = _resolve_sink_mode(sink_mode, global_window_size)
@@ -1891,6 +1891,7 @@ def swa_m13_bwd_impl(
 
     dkdv_kwargs = _default_cv_launch_kwargs()
     dkdv_kwargs["intra_cache_num"] = 1
+    dkdv_kwargs.pop("inter_cache_num", None)
     _swa_m13_dkdv_kernel[grid](
         dk, dv, partial_dk, partial_dv, do, delta, softmax_lse, q, k, v,
         causal_mask, causal_mask.shape[0], causal_mask.shape[1], sink_band,

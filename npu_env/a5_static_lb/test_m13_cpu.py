@@ -104,6 +104,7 @@ def test_ast_and_imports():
         cfgs = cfg_fn()
         assert len(cfgs) == 1 and cfgs[0].kwargs["multibuffer"] is False
     import inspect
+    assert inspect.signature(mod.swa_m13_fwd_impl).parameters["use_tile_mix_hint"].default is False
     assert inspect.signature(mod.swa_m13_bwd_impl).parameters["use_tile_mix_hint"].default is False
 
 

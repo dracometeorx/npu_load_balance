@@ -1114,28 +1114,18 @@ def _default_unit_flag() -> bool:
 
 
 def _get_fwd_autotune_configs():
-    configs = []
     uf = _default_unit_flag()
-    for MF in [True, False]:
-        for ws_mb in [2, 4]:
-            for cube_lp, vec_lp in [(2, 2), (2, 4), (4, 4)]:
-                configs.append(
-                    triton.Config(
-                        {
-                            "BLOCK_M": 128,
-                            "BLOCK_N": 128,
-                            "multibuffer": MF,
-                            "unit_flag": uf,
-                            "limit_auto_multi_buffer_only_for_local_buffer": False,
-                            "limit_auto_multi_buffer_of_local_buffer": "no-l0c",
-                            "set_workspace_multibuffer": ws_mb,
-                            "enable_hivm_auto_cv_balance": True,
-                            "tile_mix_cube_loop": cube_lp,
-                            "tile_mix_vector_loop": vec_lp,
-                        }
-                    )
-                )
-    return configs
+    return [
+        triton.Config(
+            {
+                "BLOCK_M": 128,
+                "BLOCK_N": 128,
+                "multibuffer": False,
+                "unit_flag": uf,
+                "limit_auto_multi_buffer_of_local_buffer": "no-l0c",
+            }
+        )
+    ]
 
 
 def _get_bwd_autotune_configs():
@@ -1517,7 +1507,7 @@ def swa_m12_causal_fwd_impl(
     gqa_interleave: bool = False,
     output_f32: bool = False,
     cv_knobs: Optional[Dict[str, Any]] = None,
-    use_tile_mix_hint: bool = True,
+    use_tile_mix_hint: bool = False,
 ) -> Tuple[torch.Tensor, ...]:
     assert is_causal, "swa_m12_causal_fwd_impl is specialized for causal attention"
     assert global_window_size in (None, 0), "swa_m12_causal_fwd_impl does not use sink global_window"
@@ -1654,6 +1644,7 @@ def swa_m12_causal_bwd_impl(
 
     dkdv_kwargs = _default_cv_launch_kwargs()
     dkdv_kwargs["intra_cache_num"] = 1
+    dkdv_kwargs.pop("inter_cache_num", None)
     if cv_knobs_dkdv is not None:
         dkdv_kwargs.update(cv_knobs_dkdv)
         bm = dkdv_kwargs.pop("BLOCK_M", 128)

@@ -124,11 +124,17 @@ def test_ast_and_imports():
     assert hasattr(mod, "swa_m12_causal_bwd_impl")
     assert hasattr(mod, "swa_fwd_impl")
     assert hasattr(mod, "swa_bwd_impl")
+    fwd_cfgs = mod._get_fwd_autotune_configs()
+    assert len(fwd_cfgs) == 1
+    assert fwd_cfgs[0].kwargs["multibuffer"] is False
+    assert fwd_cfgs[0].kwargs["BLOCK_M"] == 128 and fwd_cfgs[0].kwargs["BLOCK_N"] == 128
+    assert "enable_hivm_auto_cv_balance" not in fwd_cfgs[0].kwargs
     bwd_cfgs = mod._get_bwd_autotune_configs()
     assert len(bwd_cfgs) == 1
     assert bwd_cfgs[0].kwargs["multibuffer"] is False
     assert bwd_cfgs[0].kwargs["BLOCK_M"] == 128 and bwd_cfgs[0].kwargs["BLOCK_N"] == 128
     import inspect
+    assert inspect.signature(mod.swa_m12_causal_fwd_impl).parameters["use_tile_mix_hint"].default is False
     assert inspect.signature(mod.swa_m12_causal_bwd_impl).parameters["use_tile_mix_hint"].default is False
 
 
