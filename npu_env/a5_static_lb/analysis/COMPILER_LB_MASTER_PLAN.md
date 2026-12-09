@@ -7,7 +7,7 @@
 
 ## 一、已由 A5 实机钉死的事实基线（项目立项依据）
 
-在进入编译器设计前，前期原型与实机剖析已锁定以下 6 条硬件级铁律（数据均来自本项目 `flex_study`、`a5_lb_experiments`、`a5_static_lb`；注：M1.2/M1.3 Round-2 代码与实机报告当前位于 `worktree-m12-m13-analysis` 分支 `0b8fb1e` 待合入，`bench_b64_dkdv.py` 位于 `worktree-short-seq-b64` 分支，原始 `b64_dkdv_probe` 数据目录尚未归档入库）：
+在进入编译器设计前，前期原型与实机剖析已锁定以下 6 条硬件级铁律（数据均来自本项目 `flex_study`、`a5_lb_experiments`、`a5_static_lb`；注：M1.2/M1.3 Round-2 代码与实机报告及 `bench_b64_dkdv.py` 均已合入 `main`，仅 `b64_dkdv_probe` 原始结果文件尚未归档入库）：
 
 1. **Host 侧 D2H + CPU 装箱在新鲜 Mask (`K=1`) 必然负优化**：`STUDY.md` 实测 `0.4–0.6 ms` 同步开销使带权重的 Mojo/Inductor tasklist 在 `L=4K K=1` 全 15 组配对中输给 Round-Robin `5%–22%`。**调度规划必须留在设备端，零 D2H。**
 2. **A5 双 Die (`0–13` / `14–27`) L2 亲和收益巨大**：M1.2 Round-2 实测把 `H_kv` 均分给双 Die 后，`16K/52K` 三核 `aic_mte2` 统一压低 `3–10 pp`，在 TDP 功耗墙下持续核频提升 `+72 ~ +136 MHz`，叠加总周期降低使 `16K` 3 核快 `-7.6%`、`52K` 3 核快 `-11.8%`；`4K` `dkdv` 达 `86.8% MFU`、`Occupancy max/mean = 1.010, CV = 0.005`。
