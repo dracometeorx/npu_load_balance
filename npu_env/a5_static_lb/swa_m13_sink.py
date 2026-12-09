@@ -232,33 +232,37 @@ def _m13_exec_fwd_task(
                     acc, l_i, m_i, cur_q_block, cur_sk_ptr, cur_sv_ptr, s_mask, scale, USE_TILE_MIX_HINT
                 )
 
-            # Local [G, 128) overlap only when k_act_beg == 0
-            if k_act_beg == 0:
-                kv0_start = k_act_beg * BLOCK_N
-                k_offs0 = tl.arange(0, BLOCK_N)[None, :]
-                loc0_band = gen_mask_causal_with_window(
+            # Single continuous local 128x128 loop (excludes [0, G)) to preserve A5 CV pipelining
+            for kv_col in range(k_act_beg, k_act_end):
+                kv_block_start = kv_col * BLOCK_N
+                k_offs = (kv_block_start + tl.arange(0, BLOCK_N))[None, :]
+                band_mask = gen_mask_causal_with_window(
                     causal_mask_ptr, causal_mask_m_size, causal_mask_n_size,
-                    BLOCK_M, BLOCK_N, q_pos, kv0_start, TMPL_GW, LOCAL_WINDOW, q_seq_len, kv_seq_len,
+                    BLOCK_M, BLOCK_N, q_pos, kv_block_start,
+                    TMPL_GW, LOCAL_WINDOW, q_seq_len, kv_seq_len,
                 )
-                loc0_mask = loc0_band & (k_offs0 >= GLOBAL_WINDOW)
-                cur_k0 = tl.make_block_ptr(
+                mask = band_mask & (k_offs >= GLOBAL_WINDOW)
+                cur_k = tl.make_block_ptr(
                     base=k_ptr + kv_start * stride_kt + hkv * stride_kh,
                     shape=(kv_seq_len, HEAD_DIM), strides=(stride_kt, stride_kd),
-                    offsets=(0, 0), block_shape=(BLOCK_N, BLOCK_D), order=(1, 0),
+                    offsets=(kv_block_start.to(tl.int32), 0), block_shape=(BLOCK_N, BLOCK_D), order=(1, 0),
                 )
-                cur_v0 = tl.make_block_ptr(
+                cur_v = tl.make_block_ptr(
                     base=v_ptr + kv_start * stride_vt + hkv * stride_vh,
                     shape=(kv_seq_len, HEAD_DIM), strides=(stride_vt, stride_vd),
-                    offsets=(0, 0), block_shape=(BLOCK_N, BLOCK_D), order=(1, 0),
+                    offsets=(kv_block_start.to(tl.int32), 0), block_shape=(BLOCK_N, BLOCK_D), order=(1, 0),
                 )
                 acc, l_i, m_i = _m13_acc_fwd(
-                    acc, l_i, m_i, cur_q_block, cur_k0, cur_v0, loc0_mask, scale, USE_TILE_MIX_HINT
+                    acc, l_i, m_i, cur_q_block, cur_k, cur_v, mask, scale, USE_TILE_MIX_HINT
                 )
-            loc_beg = max(1, k_act_beg)
         else:
-            # S1: Process [0, gw_end) with prebuilt SWA+Sink mask-out template
+            # S1: Single continuous branchless CV-pipelined loop over [0, gw_end) U [loc_beg, k_act_end)
             gw_end = min(tl.cdiv(GLOBAL_WINDOW, BLOCK_N), num_total_blocks)
-            for kv_col in range(0, gw_end):
+            loc_beg = max(gw_end, k_act_beg)
+            num_blocks = gw_end + max(k_act_end - loc_beg, 0)
+            for idx in range(0, num_blocks):
+                is_loc = (idx >= gw_end).to(tl.int32)
+                kv_col = idx + is_loc * (loc_beg - gw_end)
                 kv_block_start = kv_col * BLOCK_N
                 mask = gen_mask_causal_with_window(
                     causal_mask_ptr, causal_mask_m_size, causal_mask_n_size,
@@ -278,67 +282,28 @@ def _m13_exec_fwd_task(
                 acc, l_i, m_i = _m13_acc_fwd(
                     acc, l_i, m_i, cur_q_block, cur_k, cur_v, mask, scale, USE_TILE_MIX_HINT
                 )
-            loc_beg = max(gw_end, k_act_beg)
     else:
-        loc_beg = k_act_beg
-
-    loc_end = k_act_end
-    f_beg = min(loc_end, max(loc_beg, tl.cdiv(max(q_pos + q_block_len - 1 - LOCAL_WINDOW, 0), BLOCK_N)))
-    f_end = min(loc_end, max(0, min(q_pos + 1, kv_seq_len) // BLOCK_N))
-    f_end = max(f_beg, f_end)
-
-    # Local 3-segment: [loc_beg, f_beg) partial, [f_beg, f_end) full (mask-free), [f_end, loc_end) partial
-    for kv_col in range(loc_beg, f_beg):
-        kv_block_start = kv_col * BLOCK_N
-        mask = gen_mask_causal_with_window(
-            causal_mask_ptr, causal_mask_m_size, causal_mask_n_size,
-            BLOCK_M, BLOCK_N, q_pos, kv_block_start,
-            TMPL_GW, LOCAL_WINDOW, q_seq_len, kv_seq_len,
-        )
-        cur_k = tl.make_block_ptr(
-            base=k_ptr + kv_start * stride_kt + hkv * stride_kh,
-            shape=(kv_seq_len, HEAD_DIM), strides=(stride_kt, stride_kd),
-            offsets=(kv_block_start.to(tl.int32), 0), block_shape=(BLOCK_N, BLOCK_D), order=(1, 0),
-        )
-        cur_v = tl.make_block_ptr(
-            base=v_ptr + kv_start * stride_vt + hkv * stride_vh,
-            shape=(kv_seq_len, HEAD_DIM), strides=(stride_vt, stride_vd),
-            offsets=(kv_block_start.to(tl.int32), 0), block_shape=(BLOCK_N, BLOCK_D), order=(1, 0),
-        )
-        acc, l_i, m_i = _m13_acc_fwd(acc, l_i, m_i, cur_q_block, cur_k, cur_v, mask, scale, USE_TILE_MIX_HINT)
-
-    for kv_col in range(f_beg, f_end):
-        kv_block_start = kv_col * BLOCK_N
-        cur_k = tl.make_block_ptr(
-            base=k_ptr + kv_start * stride_kt + hkv * stride_kh,
-            shape=(kv_seq_len, HEAD_DIM), strides=(stride_kt, stride_kd),
-            offsets=(kv_block_start.to(tl.int32), 0), block_shape=(BLOCK_N, BLOCK_D), order=(1, 0),
-        )
-        cur_v = tl.make_block_ptr(
-            base=v_ptr + kv_start * stride_vt + hkv * stride_vh,
-            shape=(kv_seq_len, HEAD_DIM), strides=(stride_vt, stride_vd),
-            offsets=(kv_block_start.to(tl.int32), 0), block_shape=(BLOCK_N, BLOCK_D), order=(1, 0),
-        )
-        acc, l_i, m_i = _m13_acc_fwd(acc, l_i, m_i, cur_q_block, cur_k, cur_v, True, scale, USE_TILE_MIX_HINT)
-
-    for kv_col in range(f_end, loc_end):
-        kv_block_start = kv_col * BLOCK_N
-        mask = gen_mask_causal_with_window(
-            causal_mask_ptr, causal_mask_m_size, causal_mask_n_size,
-            BLOCK_M, BLOCK_N, q_pos, kv_block_start,
-            TMPL_GW, LOCAL_WINDOW, q_seq_len, kv_seq_len,
-        )
-        cur_k = tl.make_block_ptr(
-            base=k_ptr + kv_start * stride_kt + hkv * stride_kh,
-            shape=(kv_seq_len, HEAD_DIM), strides=(stride_kt, stride_kd),
-            offsets=(kv_block_start.to(tl.int32), 0), block_shape=(BLOCK_N, BLOCK_D), order=(1, 0),
-        )
-        cur_v = tl.make_block_ptr(
-            base=v_ptr + kv_start * stride_vt + hkv * stride_vh,
-            shape=(kv_seq_len, HEAD_DIM), strides=(stride_vt, stride_vd),
-            offsets=(kv_block_start.to(tl.int32), 0), block_shape=(BLOCK_N, BLOCK_D), order=(1, 0),
-        )
-        acc, l_i, m_i = _m13_acc_fwd(acc, l_i, m_i, cur_q_block, cur_k, cur_v, mask, scale, USE_TILE_MIX_HINT)
+        # G == 0: Single continuous CV-pipelined loop over [k_act_beg, k_act_end)
+        for kv_col in range(k_act_beg, k_act_end):
+            kv_block_start = kv_col * BLOCK_N
+            mask = gen_mask_causal_with_window(
+                causal_mask_ptr, causal_mask_m_size, causal_mask_n_size,
+                BLOCK_M, BLOCK_N, q_pos, kv_block_start,
+                TMPL_GW, LOCAL_WINDOW, q_seq_len, kv_seq_len,
+            )
+            cur_k = tl.make_block_ptr(
+                base=k_ptr + kv_start * stride_kt + hkv * stride_kh,
+                shape=(kv_seq_len, HEAD_DIM), strides=(stride_kt, stride_kd),
+                offsets=(kv_block_start.to(tl.int32), 0), block_shape=(BLOCK_N, BLOCK_D), order=(1, 0),
+            )
+            cur_v = tl.make_block_ptr(
+                base=v_ptr + kv_start * stride_vt + hkv * stride_vh,
+                shape=(kv_seq_len, HEAD_DIM), strides=(stride_vt, stride_vd),
+                offsets=(kv_block_start.to(tl.int32), 0), block_shape=(BLOCK_N, BLOCK_D), order=(1, 0),
+            )
+            acc, l_i, m_i = _m13_acc_fwd(
+                acc, l_i, m_i, cur_q_block, cur_k, cur_v, mask, scale, USE_TILE_MIX_HINT
+            )
 
     lse_i = m_i + tl.math.log(l_i)
     lse_i_offs = (q_block_start + tl.arange(0, BLOCK_M)).to(tl.int32)
@@ -795,7 +760,8 @@ def _swa_m13_fwd_body(
             slot_in_wave = tl.where(w % 2 == 0, core_local, die_cores - 1 - core_local)
             local_task_id = w * die_cores + slot_in_wave - die_task_cursor
             if local_task_id >= 0 and local_task_id < tasks_per_die:
-                q_row = local_task_id // hq_group
+                # Descending q_row puts lightest ramp-up Q rows (weight 1) in the tail wave
+                q_row = num_q_chunks - 1 - (local_task_id // hq_group)
                 hq_loc = local_task_id % hq_group
                 if GQA_INTERLEAVE:
                     hkv_loc = hq_loc % hkv_group
@@ -877,7 +843,8 @@ def _swa_m13_dq_body(
             slot_in_wave = tl.where(w % 2 == 0, core_local, die_cores - 1 - core_local)
             local_task_id = w * die_cores + slot_in_wave - die_task_cursor
             if local_task_id >= 0 and local_task_id < tasks_per_die:
-                q_row = local_task_id // hq_group
+                # Descending q_row puts lightest ramp-up Q rows (weight 1) in the tail wave
+                q_row = num_q_chunks - 1 - (local_task_id // hq_group)
                 hq_loc = local_task_id % hq_group
                 if GQA_INTERLEAVE:
                     hkv_loc = hq_loc % hkv_group
@@ -1148,15 +1115,13 @@ def _swa_m13_dkdv_body(
 # ---------------------------------------------------------------------------
 
 def _get_m13_fwd_configs():
-    uf = _default_unit_flag()
+    # Match M1.1 fast single-loop Fwd CV pipeline config (no extra unit_flag / no-l0c)
     return [
         triton.Config(
             {
                 "BLOCK_M": 128,
                 "BLOCK_N": 128,
                 "multibuffer": False,
-                "unit_flag": uf,
-                "limit_auto_multi_buffer_of_local_buffer": "no-l0c",
             }
         )
     ]
@@ -1164,6 +1129,32 @@ def _get_m13_fwd_configs():
 
 def _get_m13_bwd_configs():
     uf = _default_unit_flag()
+    # Single-loop single-Fixpipe Bwd (G=0 & S1) has UB headroom to autotune multibuffer=True/False
+    return [
+        triton.Config(
+            {
+                "BLOCK_M": 128,
+                "BLOCK_N": 128,
+                "multibuffer": True,
+                "unit_flag": uf,
+                "limit_auto_multi_buffer_of_local_buffer": "no-l0c",
+            }
+        ),
+        triton.Config(
+            {
+                "BLOCK_M": 128,
+                "BLOCK_N": 128,
+                "multibuffer": False,
+                "unit_flag": uf,
+                "limit_auto_multi_buffer_of_local_buffer": "no-l0c",
+            }
+        ),
+    ]
+
+
+def _get_m13_bwd_s2_configs():
+    uf = _default_unit_flag()
+    # Dual-shape S2 dK/dV (128x128 + 128xBN_sink) stays on multibuffer=False to avoid narrow-tile sync NaNs
     return [
         triton.Config(
             {
@@ -1173,7 +1164,7 @@ def _get_m13_bwd_configs():
                 "unit_flag": uf,
                 "limit_auto_multi_buffer_of_local_buffer": "no-l0c",
             }
-        )
+        ),
     ]
 
 
@@ -1246,6 +1237,49 @@ def _swa_m13_dq_kernel(
 )
 @triton.jit
 def _swa_m13_dkdv_kernel(
+    dk_ptr, dv_ptr, partial_dk_ptr, partial_dv_ptr,
+    do_ptr, delta_ptr, lse_ptr, q_ptr, k_ptr, v_ptr,
+    causal_mask_ptr, causal_mask_m_size: tl.constexpr, causal_mask_n_size: tl.constexpr, sink_band_ptr,
+    bsz, cu_q_lens_ptr, cu_total_seq_lens_ptr, scale,
+    stride_dkt, stride_dkh, stride_dkd,
+    stride_dvt, stride_dvh, stride_dvd,
+    stride_p_b, stride_p_h, stride_p_s, stride_p_n, stride_p_d,
+    stride_dot, stride_doh, stride_dod,
+    stride_delta_h, stride_delta_t,
+    stride_lse_h, stride_lse_t,
+    stride_qt, stride_qh, stride_qd,
+    stride_kt, stride_kh, stride_kd,
+    stride_vt, stride_vh, stride_vd,
+    GLOBAL_WINDOW: tl.constexpr, LOCAL_WINDOW: tl.constexpr,
+    NUM_Q_HEADS: tl.constexpr, NUM_KV_HEADS: tl.constexpr,
+    GQA_INTERLEAVE: tl.constexpr, HEAD_DIM: tl.constexpr, BLOCK_D: tl.constexpr,
+    SINK_MODE: tl.constexpr, BLOCK_N_SINK: tl.constexpr,
+    S1_MAX_SLOTS: tl.constexpr, S2_MAX_SLOTS: tl.constexpr,
+    HAS_PARTIAL_WS: tl.constexpr, USE_TILE_MIX_HINT: tl.constexpr,
+    BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr,
+):
+    _swa_m13_dkdv_body(
+        dk_ptr, dv_ptr, partial_dk_ptr, partial_dv_ptr,
+        do_ptr, delta_ptr, lse_ptr, q_ptr, k_ptr, v_ptr,
+        causal_mask_ptr, causal_mask_m_size, causal_mask_n_size, sink_band_ptr,
+        bsz, cu_q_lens_ptr, cu_total_seq_lens_ptr, scale,
+        stride_dkt, stride_dkh, stride_dkd, stride_dvt, stride_dvh, stride_dvd,
+        stride_p_b, stride_p_h, stride_p_s, stride_p_n, stride_p_d,
+        stride_dot, stride_doh, stride_dod, stride_delta_h, stride_delta_t,
+        stride_lse_h, stride_lse_t, stride_qt, stride_qh, stride_qd,
+        stride_kt, stride_kh, stride_kd, stride_vt, stride_vh, stride_vd,
+        GLOBAL_WINDOW, LOCAL_WINDOW, NUM_Q_HEADS, NUM_KV_HEADS, GQA_INTERLEAVE,
+        HEAD_DIM, BLOCK_D, BLOCK_M, BLOCK_N, SINK_MODE, BLOCK_N_SINK,
+        S1_MAX_SLOTS, S2_MAX_SLOTS, HAS_PARTIAL_WS, USE_TILE_MIX_HINT,
+    )
+
+
+@triton.autotune(
+    configs=_get_m13_bwd_s2_configs(),
+    key=["HEAD_DIM", "GLOBAL_WINDOW", "LOCAL_WINDOW", "SINK_MODE", "BLOCK_N_SINK", "HAS_PARTIAL_WS"],
+)
+@triton.jit
+def _swa_m13_dkdv_kernel_s2(
     dk_ptr, dv_ptr, partial_dk_ptr, partial_dv_ptr,
     do_ptr, delta_ptr, lse_ptr, q_ptr, k_ptr, v_ptr,
     causal_mask_ptr, causal_mask_m_size: tl.constexpr, causal_mask_n_size: tl.constexpr, sink_band_ptr,
@@ -1521,7 +1555,7 @@ def swa_m13_fwd_impl(
     softmax_scale: Optional[float] = None,
     gqa_interleave: bool = False,
     output_f32: bool = False,
-    sink_mode: str = "s2_bn16",
+    sink_mode: str = "s1",
     use_tile_mix_hint: bool = False,
 ) -> Tuple[torch.Tensor, ...]:
     assert is_causal, "swa_m13_fwd_impl expects causal SWA"
@@ -1587,7 +1621,7 @@ def swa_m13_bwd_impl(
     global_window_size: Optional[int] = None,
     softmax_scale: Optional[float] = None,
     gqa_interleave: bool = False,
-    sink_mode: str = "s2_bn16",
+    sink_mode: str = "s1",
     use_tile_mix_hint: bool = False,
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     assert is_causal, "swa_m13_bwd_impl expects causal SWA"
@@ -1650,23 +1684,42 @@ def swa_m13_bwd_impl(
     dkdv_kwargs = _default_cv_launch_kwargs()
     dkdv_kwargs["intra_cache_num"] = 1
     dkdv_kwargs.pop("inter_cache_num", None)
-    _swa_m13_dkdv_kernel[grid](
-        dk, dv, partial_dk, partial_dv, do, delta, softmax_lse, q, k, v,
-        causal_mask, causal_mask.shape[0], causal_mask.shape[1], sink_band,
-        bsz, cu_q_lens, cu_total_seq_lens, softmax_scale,
-        dk.stride(0), dk.stride(1), dk.stride(2),
-        dv.stride(0), dv.stride(1), dv.stride(2),
-        p_sb, p_sh, p_ss, p_sn, p_sd,
-        do.stride(0), do.stride(1), do.stride(2),
-        delta.stride(0), delta.stride(1),
-        softmax_lse.stride(0), softmax_lse.stride(1),
-        q.stride(0), q.stride(1), q.stride(2),
-        k.stride(0), k.stride(1), k.stride(2),
-        v.stride(0), v.stride(1), v.stride(2),
-        gw, lw, num_q_heads, num_kv_heads, gqa_interleave, head_dim, head_dim,
-        s_mode_id, bn_sink, _S1_MAX_SLOTS, _S2_MAX_SLOTS, has_partial_ws, use_tile_mix_hint,
-        **dkdv_kwargs,
-    )
+    if gw > 0 and s_mode_id == 2:
+        _swa_m13_dkdv_kernel_s2[grid](
+            dk, dv, partial_dk, partial_dv, do, delta, softmax_lse, q, k, v,
+            causal_mask, causal_mask.shape[0], causal_mask.shape[1], sink_band,
+            bsz, cu_q_lens, cu_total_seq_lens, softmax_scale,
+            dk.stride(0), dk.stride(1), dk.stride(2),
+            dv.stride(0), dv.stride(1), dv.stride(2),
+            p_sb, p_sh, p_ss, p_sn, p_sd,
+            do.stride(0), do.stride(1), do.stride(2),
+            delta.stride(0), delta.stride(1),
+            softmax_lse.stride(0), softmax_lse.stride(1),
+            q.stride(0), q.stride(1), q.stride(2),
+            k.stride(0), k.stride(1), k.stride(2),
+            v.stride(0), v.stride(1), v.stride(2),
+            gw, lw, num_q_heads, num_kv_heads, gqa_interleave, head_dim, head_dim,
+            s_mode_id, bn_sink, _S1_MAX_SLOTS, _S2_MAX_SLOTS, has_partial_ws, use_tile_mix_hint,
+            **dkdv_kwargs,
+        )
+    else:
+        _swa_m13_dkdv_kernel[grid](
+            dk, dv, partial_dk, partial_dv, do, delta, softmax_lse, q, k, v,
+            causal_mask, causal_mask.shape[0], causal_mask.shape[1], sink_band,
+            bsz, cu_q_lens, cu_total_seq_lens, softmax_scale,
+            dk.stride(0), dk.stride(1), dk.stride(2),
+            dv.stride(0), dv.stride(1), dv.stride(2),
+            p_sb, p_sh, p_ss, p_sn, p_sd,
+            do.stride(0), do.stride(1), do.stride(2),
+            delta.stride(0), delta.stride(1),
+            softmax_lse.stride(0), softmax_lse.stride(1),
+            q.stride(0), q.stride(1), q.stride(2),
+            k.stride(0), k.stride(1), k.stride(2),
+            v.stride(0), v.stride(1), v.stride(2),
+            gw, lw, num_q_heads, num_kv_heads, gqa_interleave, head_dim, head_dim,
+            s_mode_id, bn_sink, _S1_MAX_SLOTS, _S2_MAX_SLOTS, has_partial_ws, use_tile_mix_hint,
+            **dkdv_kwargs,
+        )
 
     if has_partial_ws:
         if s_mode_id == 1:
