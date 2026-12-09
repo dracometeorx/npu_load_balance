@@ -369,7 +369,9 @@ def run_bench_mode(
             f"clock={observed_set} ({len(ok)}/{len(samples)} @1650MHz)",
             flush=True,
         )
-    return {"cases": summaries}
+    autotune_summary = _summarize_autotune_configs(mods)
+    print("\n  [AUTOTUNE WINNERS]", json.dumps(autotune_summary, indent=2), flush=True)
+    return {"cases": summaries, "autotune_configs": autotune_summary}
 
 
 # ---------------------------------------------------------------------------
@@ -476,13 +478,29 @@ def run_sweep_knobs_mode(
 # Mode: profile (CANN 9.1 PipeUtilization + Occupancy + Optional .ttadapter)
 # ---------------------------------------------------------------------------
 
+def _summarize_autotune_configs(mods: Dict[str, Any]) -> Dict[str, Dict[str, Dict[str, Any]]]:
+    summary: Dict[str, Dict[str, Dict[str, Any]]] = {}
+    for mod_name, mod in mods.items():
+        mod_out: Dict[str, Dict[str, Any]] = {}
+        for kname in ALL_M12_BENCH_KERNELS:
+            kobj = getattr(mod, kname, None)
+            if kobj is not None and hasattr(kobj, "configs") and hasattr(kobj, "cache") and kobj.cache:
+                mod_out[kname] = {
+                    str(k): dict(getattr(cfg, "kwargs", {}))
+                    for k, cfg in kobj.cache.items()
+                }
+        if mod_out:
+            summary[mod_name] = mod_out
+    return summary
+
+
 def _export_m12_autotune(mods: Dict[str, Any], path: Path) -> None:
     caches: Dict[str, Dict[Any, Any]] = {}
     for mod_name, mod in mods.items():
         c = {}
         for kname in ALL_M12_BENCH_KERNELS:
             kobj = getattr(mod, kname, None)
-            if kobj is not None and hasattr(kobj, "cache") and kobj.cache:
+            if kobj is not None and hasattr(kobj, "configs") and hasattr(kobj, "cache") and kobj.cache:
                 c[kname] = dict(kobj.cache)
         caches[mod_name] = c
     with path.open("wb") as f:
@@ -631,6 +649,8 @@ def run_profile_mode(
 
     autotune_pkl = out_dir / "m12_autotune_cache.pkl"
     _export_m12_autotune(mods, autotune_pkl)
+    autotune_summary = _summarize_autotune_configs(mods)
+    print("\n  [AUTOTUNE WINNERS]", json.dumps(autotune_summary, indent=2), flush=True)
 
     occ_res: Dict[Tuple[str, str], Dict[str, Any]] = {}
     if profile_kind in ("occupancy", "both") and shutil.which("msprof") is not None:
@@ -677,10 +697,19 @@ def run_profile_mode(
                         break
                 occ_res[(case.case_id, var)] = res
                 if res["status"] == "ok":
+                    fwd_k = "_swa_fwd_kernel" if var == "swa_m11" else "_swa_m12_causal_fwd_kernel"
+                    dq_k = "_swa_bwd_dq_kernel" if var == "swa_m11" else "_swa_m12_causal_dq_kernel"
                     dkdv_k = "_swa_bwd_dkdv_kernel" if var == "swa_m11" else "_swa_m12_causal_dkdv_kernel"
-                    d = res["kernels"].get(dkdv_k, {})
-                    if d:
-                        print(f"  [OCC] {case.case_id} | {var}: dkdv max/mean={d.get('cube_max_over_mean', 0):.3f}, CV={d.get('cube_cv', 0):.3f}, active={d.get('active_cores')}/28, freq={d.get('cur_freq_mhz')}MHz", flush=True)
+                    parts = []
+                    for label, kk in (("fwd", fwd_k), ("dq", dq_k), ("dkdv", dkdv_k)):
+                        kd = res["kernels"].get(kk, {})
+                        if kd:
+                            parts.append(
+                                f"{label}(max/mean={kd.get('cube_max_over_mean', 0):.3f},CV={kd.get('cube_cv', 0):.3f},act={kd.get('active_cores')}/28)"
+                            )
+                    d = res["kernels"].get(dkdv_k, {}) or res["kernels"].get(fwd_k, {})
+                    if parts:
+                        print(f"  [OCC] {case.case_id} | {var:15s}: " + " | ".join(parts) + f" | freq={d.get('cur_freq_mhz')}MHz", flush=True)
 
     ttadapter_files = _save_ttadapter_artifacts(out_dir) if save_ttadapter else []
     combined = []
@@ -691,7 +720,7 @@ def run_profile_mode(
                 "pipe": pipe_res.get((case.case_id, var)),
                 "occupancy": occ_res.get((case.case_id, var)),
             })
-    return {"cases": combined, "ttadapter_artifacts": ttadapter_files}
+    return {"cases": combined, "ttadapter_artifacts": ttadapter_files, "autotune_configs": autotune_summary}
 
 
 def main() -> int:

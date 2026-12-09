@@ -17,6 +17,7 @@ from dataclasses import asdict
 from datetime import datetime, timezone
 import gc
 import importlib
+import json
 import os
 from pathlib import Path
 import pickle
@@ -39,6 +40,7 @@ M13_TARGET_KERNELS = (
     "_swa_m13_fwd_kernel",
     "_swa_m13_bwd_preprocess",
     "_swa_m13_dkdv_kernel",
+    "_swa_m13_dkdv_kernel_s2",
     "_swa_m13_reduce_s1_dkdv",
     "_swa_m13_reduce_s2_dkdv",
     "_swa_m13_dq_kernel",
@@ -391,12 +393,30 @@ def run_bench_mode(
             f"clock={observed_set} ({len(ok)}/{len(samples)} @1650MHz)",
             flush=True,
         )
-    return {"cases": summaries}
+    autotune_summary = _summarize_m13_autotune(mods)
+    print("\n  [AUTOTUNE WINNERS]", json.dumps(autotune_summary, indent=2), flush=True)
+    return {"cases": summaries, "autotune_configs": autotune_summary}
 
 
 # ---------------------------------------------------------------------------
 # Mode: profile
 # ---------------------------------------------------------------------------
+
+def _summarize_m13_autotune(mods: Dict[str, Any]) -> Dict[str, Dict[str, Dict[str, Any]]]:
+    summary: Dict[str, Dict[str, Dict[str, Any]]] = {}
+    for mod_name, mod in mods.items():
+        mod_out: Dict[str, Dict[str, Any]] = {}
+        for kname in ALL_M13_BENCH_KERNELS:
+            kobj = getattr(mod, kname, None)
+            if kobj is not None and hasattr(kobj, "configs") and hasattr(kobj, "cache") and kobj.cache:
+                mod_out[kname] = {
+                    str(k): dict(getattr(cfg, "kwargs", {}))
+                    for k, cfg in kobj.cache.items()
+                }
+        if mod_out:
+            summary[mod_name] = mod_out
+    return summary
+
 
 def _export_m13_autotune(mods: Dict[str, Any], path: Path) -> None:
     caches: Dict[str, Dict[Any, Any]] = {}
@@ -404,7 +424,7 @@ def _export_m13_autotune(mods: Dict[str, Any], path: Path) -> None:
         c = {}
         for kname in ALL_M13_BENCH_KERNELS:
             kobj = getattr(mod, kname, None)
-            if kobj is not None and hasattr(kobj, "cache") and kobj.cache:
+            if kobj is not None and hasattr(kobj, "configs") and hasattr(kobj, "cache") and kobj.cache:
                 c[kname] = dict(kobj.cache)
         caches[mod_name] = c
     with path.open("wb") as f:
@@ -508,7 +528,12 @@ def run_profile_mode(
 
                 fwd_k = "_swa_fwd_kernel" if var == "swa_m11" else "_swa_m13_fwd_kernel"
                 dq_k = "_swa_bwd_dq_kernel" if var == "swa_m11" else "_swa_m13_dq_kernel"
-                dkdv_k = "_swa_bwd_dkdv_kernel" if var == "swa_m11" else "_swa_m13_dkdv_kernel"
+                if var == "swa_m11":
+                    dkdv_k = "_swa_bwd_dkdv_kernel"
+                elif case.global_window > 0 and var.startswith("swa_m13_s2"):
+                    dkdv_k = "_swa_m13_dkdv_kernel_s2"
+                else:
+                    dkdv_k = "_swa_m13_dkdv_kernel"
                 fwd_us = k_summary.get(fwd_k, {}).get("duration_us")
                 dq_us = k_summary.get(dq_k, {}).get("duration_us")
                 dkdv_us = k_summary.get(dkdv_k, {}).get("duration_us")
@@ -538,6 +563,8 @@ def run_profile_mode(
 
     autotune_pkl = out_dir / "m13_autotune_cache.pkl"
     _export_m13_autotune(mods, autotune_pkl)
+    autotune_summary = _summarize_m13_autotune(mods)
+    print("\n  [AUTOTUNE WINNERS]", json.dumps(autotune_summary, indent=2), flush=True)
 
     occ_res: Dict[Tuple[str, str], Dict[str, Any]] = {}
     if profile_kind in ("occupancy", "both") and shutil.which("msprof") is not None:
@@ -581,10 +608,24 @@ def run_profile_mode(
                         break
                 occ_res[(case.case_id, var)] = res
                 if res["status"] == "ok":
-                    dkdv_k = "_swa_bwd_dkdv_kernel" if var == "swa_m11" else "_swa_m13_dkdv_kernel"
-                    d = res["kernels"].get(dkdv_k, {})
-                    if d:
-                        print(f"  [OCC] {case.case_id} | {var:16s}: dkdv max/mean={d.get('cube_max_over_mean', 0):.3f}, CV={d.get('cube_cv', 0):.3f}, active={d.get('active_cores')}/28, freq={d.get('cur_freq_mhz')}MHz", flush=True)
+                    fwd_k = "_swa_fwd_kernel" if var == "swa_m11" else "_swa_m13_fwd_kernel"
+                    dq_k = "_swa_bwd_dq_kernel" if var == "swa_m11" else "_swa_m13_dq_kernel"
+                    if var == "swa_m11":
+                        dkdv_k = "_swa_bwd_dkdv_kernel"
+                    elif case.global_window > 0 and var.startswith("swa_m13_s2"):
+                        dkdv_k = "_swa_m13_dkdv_kernel_s2"
+                    else:
+                        dkdv_k = "_swa_m13_dkdv_kernel"
+                    parts = []
+                    for label, kk in (("fwd", fwd_k), ("dq", dq_k), ("dkdv", dkdv_k)):
+                        kd = res["kernels"].get(kk, {})
+                        if kd:
+                            parts.append(
+                                f"{label}(max/mean={kd.get('cube_max_over_mean', 0):.3f},CV={kd.get('cube_cv', 0):.3f},act={kd.get('active_cores')}/28)"
+                            )
+                    d = res["kernels"].get(dkdv_k, {}) or res["kernels"].get(fwd_k, {})
+                    if parts:
+                        print(f"  [OCC] {case.case_id} | {var:16s}: " + " | ".join(parts) + f" | freq={d.get('cur_freq_mhz')}MHz", flush=True)
 
     ttadapter_files: List[str] = []
     if save_ttadapter:
@@ -607,7 +648,7 @@ def run_profile_mode(
                 "pipe": pipe_res.get((case.case_id, var)),
                 "occupancy": occ_res.get((case.case_id, var)),
             })
-    return {"cases": combined, "ttadapter_artifacts": ttadapter_files}
+    return {"cases": combined, "ttadapter_artifacts": ttadapter_files, "autotune_configs": autotune_summary}
 
 
 def main() -> int:

@@ -100,9 +100,14 @@ def test_ast_and_imports():
     mod = importlib.import_module("swa_m13_sink")
     assert hasattr(mod, "swa_m13_fwd_impl")
     assert hasattr(mod, "swa_m13_bwd_impl")
-    for cfg_fn in (mod._get_m13_fwd_configs, mod._get_m13_bwd_configs):
-        cfgs = cfg_fn()
-        assert len(cfgs) == 1 and cfgs[0].kwargs["multibuffer"] is False
+    fwd_cfgs = mod._get_m13_fwd_configs()
+    assert len(fwd_cfgs) == 1 and fwd_cfgs[0].kwargs["multibuffer"] is False
+    assert "unit_flag" not in fwd_cfgs[0].kwargs
+    assert "limit_auto_multi_buffer_of_local_buffer" not in fwd_cfgs[0].kwargs
+    bwd_cfgs = mod._get_m13_bwd_configs()
+    assert len(bwd_cfgs) == 2
+    assert {c.kwargs["multibuffer"] for c in bwd_cfgs} == {True, False}
+    assert all(c.kwargs["BLOCK_M"] == 128 and c.kwargs["BLOCK_N"] == 128 for c in bwd_cfgs)
     import inspect
     assert inspect.signature(mod.swa_m13_fwd_impl).parameters["use_tile_mix_hint"].default is False
     assert inspect.signature(mod.swa_m13_bwd_impl).parameters["use_tile_mix_hint"].default is False

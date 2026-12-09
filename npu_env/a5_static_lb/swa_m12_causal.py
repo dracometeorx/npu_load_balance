@@ -205,6 +205,7 @@ def _m12_exec_fwd_task(
     hq,
     hkv,
     q_row,
+    num_total_blocks,
     p_beg,
     p_end,
     f_beg,
@@ -232,6 +233,7 @@ def _m12_exec_fwd_task(
     OUTPUT_F32: tl.constexpr,
     BLOCK_M: tl.constexpr,
     BLOCK_N: tl.constexpr,
+    USE_FULL_SPLIT: tl.constexpr,
     USE_TILE_MIX_HINT: tl.constexpr,
 ):
     lse_i_ptr = lse_ptr + hq * stride_lse_h + q_start * stride_lse_t
@@ -252,54 +254,80 @@ def _m12_exec_fwd_task(
     l_i = tl.zeros((BLOCK_M,), dtype=tl.float32)
     acc = tl.zeros((BLOCK_M, HEAD_DIM), dtype=tl.float32)
 
-    # Full KV span: 100% mask-free fast path
-    for kv_col in range(f_beg, f_end):
-        kv_block_start = kv_col * BLOCK_N
-        cur_k_block_ptr = tl.make_block_ptr(
-            base=k_ptr + kv_start * stride_kt + hkv * stride_kh,
-            shape=(kv_seq_len, HEAD_DIM),
-            strides=(stride_kt, stride_kd),
-            offsets=(kv_block_start.to(tl.int32), 0),
-            block_shape=(BLOCK_N, BLOCK_D),
-            order=(1, 0),
-        )
-        cur_v_block_ptr = tl.make_block_ptr(
-            base=v_ptr + kv_start * stride_vt + hkv * stride_vh,
-            shape=(kv_seq_len, HEAD_DIM),
-            strides=(stride_vt, stride_vd),
-            offsets=(kv_block_start.to(tl.int32), 0),
-            block_shape=(BLOCK_N, BLOCK_D),
-            order=(1, 0),
-        )
-        acc, l_i, m_i = _m12_acc_fwd_MxN(
-            acc, l_i, m_i, cur_q_block, cur_k_block_ptr, cur_v_block_ptr,
-            True, scale, HEAD_DIM, BLOCK_M, BLOCK_N, BLOCK_D, USE_TILE_MIX_HINT,
-        )
+    if USE_FULL_SPLIT:
+        # Full KV span: 100% mask-free fast path (long sequences where full tiles dominate)
+        for kv_col in range(f_beg, f_end):
+            kv_block_start = kv_col * BLOCK_N
+            cur_k_block_ptr = tl.make_block_ptr(
+                base=k_ptr + kv_start * stride_kt + hkv * stride_kh,
+                shape=(kv_seq_len, HEAD_DIM),
+                strides=(stride_kt, stride_kd),
+                offsets=(kv_block_start.to(tl.int32), 0),
+                block_shape=(BLOCK_N, BLOCK_D),
+                order=(1, 0),
+            )
+            cur_v_block_ptr = tl.make_block_ptr(
+                base=v_ptr + kv_start * stride_vt + hkv * stride_vh,
+                shape=(kv_seq_len, HEAD_DIM),
+                strides=(stride_vt, stride_vd),
+                offsets=(kv_block_start.to(tl.int32), 0),
+                block_shape=(BLOCK_N, BLOCK_D),
+                order=(1, 0),
+            )
+            acc, l_i, m_i = _m12_acc_fwd_MxN(
+                acc, l_i, m_i, cur_q_block, cur_k_block_ptr, cur_v_block_ptr,
+                True, scale, HEAD_DIM, BLOCK_M, BLOCK_N, BLOCK_D, USE_TILE_MIX_HINT,
+            )
 
-    # Partial KV span: mask-out prebuilt bool band (at most 1-2 tiles)
-    for kv_col in range(p_beg, p_end):
-        kv_block_start = kv_col * BLOCK_N
-        mask = _load_causal_band_mask(causal_band_ptr, q_pos, kv_block_start, BLOCK_M, BLOCK_N)
-        cur_k_block_ptr = tl.make_block_ptr(
-            base=k_ptr + kv_start * stride_kt + hkv * stride_kh,
-            shape=(kv_seq_len, HEAD_DIM),
-            strides=(stride_kt, stride_kd),
-            offsets=(kv_block_start.to(tl.int32), 0),
-            block_shape=(BLOCK_N, BLOCK_D),
-            order=(1, 0),
-        )
-        cur_v_block_ptr = tl.make_block_ptr(
-            base=v_ptr + kv_start * stride_vt + hkv * stride_vh,
-            shape=(kv_seq_len, HEAD_DIM),
-            strides=(stride_vt, stride_vd),
-            offsets=(kv_block_start.to(tl.int32), 0),
-            block_shape=(BLOCK_N, BLOCK_D),
-            order=(1, 0),
-        )
-        acc, l_i, m_i = _m12_acc_fwd_MxN(
-            acc, l_i, m_i, cur_q_block, cur_k_block_ptr, cur_v_block_ptr,
-            mask, scale, HEAD_DIM, BLOCK_M, BLOCK_N, BLOCK_D, USE_TILE_MIX_HINT,
-        )
+        # Partial KV span: mask-out prebuilt bool band (at most 1-2 tiles)
+        for kv_col in range(p_beg, p_end):
+            kv_block_start = kv_col * BLOCK_N
+            mask = _load_causal_band_mask(causal_band_ptr, q_pos, kv_block_start, BLOCK_M, BLOCK_N)
+            cur_k_block_ptr = tl.make_block_ptr(
+                base=k_ptr + kv_start * stride_kt + hkv * stride_kh,
+                shape=(kv_seq_len, HEAD_DIM),
+                strides=(stride_kt, stride_kd),
+                offsets=(kv_block_start.to(tl.int32), 0),
+                block_shape=(BLOCK_N, BLOCK_D),
+                order=(1, 0),
+            )
+            cur_v_block_ptr = tl.make_block_ptr(
+                base=v_ptr + kv_start * stride_vt + hkv * stride_vh,
+                shape=(kv_seq_len, HEAD_DIM),
+                strides=(stride_vt, stride_vd),
+                offsets=(kv_block_start.to(tl.int32), 0),
+                block_shape=(BLOCK_N, BLOCK_D),
+                order=(1, 0),
+            )
+            acc, l_i, m_i = _m12_acc_fwd_MxN(
+                acc, l_i, m_i, cur_q_block, cur_k_block_ptr, cur_v_block_ptr,
+                mask, scale, HEAD_DIM, BLOCK_M, BLOCK_N, BLOCK_D, USE_TILE_MIX_HINT,
+            )
+    else:
+        # Single continuous CV-pipelined loop with 48 KiB direct-2D causal band (short/medium L)
+        for kv_col in range(0, num_total_blocks):
+            kv_block_start = kv_col * BLOCK_N
+            mask = _load_causal_band_mask(causal_band_ptr, q_pos, kv_block_start, BLOCK_M, BLOCK_N)
+            cur_k_block_ptr = tl.make_block_ptr(
+                base=k_ptr + kv_start * stride_kt + hkv * stride_kh,
+                shape=(kv_seq_len, HEAD_DIM),
+                strides=(stride_kt, stride_kd),
+                offsets=(kv_block_start.to(tl.int32), 0),
+                block_shape=(BLOCK_N, BLOCK_D),
+                order=(1, 0),
+            )
+            cur_v_block_ptr = tl.make_block_ptr(
+                base=v_ptr + kv_start * stride_vt + hkv * stride_vh,
+                shape=(kv_seq_len, HEAD_DIM),
+                strides=(stride_vt, stride_vd),
+                offsets=(kv_block_start.to(tl.int32), 0),
+                block_shape=(BLOCK_N, BLOCK_D),
+                order=(1, 0),
+            )
+            acc, l_i, m_i = _m12_acc_fwd_MxN(
+                acc, l_i, m_i, cur_q_block, cur_k_block_ptr, cur_v_block_ptr,
+                mask, scale, HEAD_DIM, BLOCK_M, BLOCK_N, BLOCK_D, USE_TILE_MIX_HINT,
+            )
 
     lse_i = m_i + tl.math.log(l_i)
     lse_i_offs = (q_block_start + tl.arange(0, BLOCK_M)).to(tl.int32)
@@ -629,7 +657,7 @@ def _swa_m12_causal_fwd_body(
     NUM_Q_HEADS: tl.constexpr, NUM_KV_HEADS: tl.constexpr,
     GQA_INTERLEAVE: tl.constexpr, HEAD_DIM: tl.constexpr, BLOCK_D: tl.constexpr,
     OUTPUT_F32: tl.constexpr, BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr,
-    USE_TILE_MIX_HINT: tl.constexpr,
+    USE_FULL_SPLIT: tl.constexpr, USE_TILE_MIX_HINT: tl.constexpr,
 ):
     tl.static_assert(HEAD_DIM <= BLOCK_D, "BLOCK_D must be >= HEAD_DIM")
     pid = tl.program_id(0)
@@ -669,7 +697,8 @@ def _swa_m12_causal_fwd_body(
             slot_in_wave = tl.where(w % 2 == 0, core_local, die_cores - 1 - core_local)
             local_task_id = w * die_cores + slot_in_wave - die_task_cursor
             if local_task_id >= 0 and local_task_id < tasks_per_die:
-                q_row = local_task_id // hq_group
+                # Descending q_row puts lightest Q rows (weight 1) in the tail wave
+                q_row = num_q_chunks - 1 - (local_task_id // hq_group)
                 hq_loc = local_task_id % hq_group
                 if GQA_INTERLEAVE:
                     hkv_loc = hq_loc % hkv_group
@@ -694,14 +723,14 @@ def _swa_m12_causal_fwd_body(
                 _m12_exec_fwd_task(
                     o_ptr, o_f32_ptr, lse_ptr, q_ptr, k_ptr, v_ptr, causal_band_ptr,
                     q_start, kv_start, q_seq_len, kv_seq_len, kv_computed_len,
-                    hq, hkv, q_row, p_beg, p_end, f_beg, f_end, scale,
+                    hq, hkv, q_row, num_total_blocks, p_beg, p_end, f_beg, f_end, scale,
                     stride_ot, stride_oh, stride_od,
                     stride_ot_f32, stride_oh_f32, stride_od_f32,
                     stride_lse_h, stride_lse_t,
                     stride_qt, stride_qh, stride_qd,
                     stride_kt, stride_kh, stride_kd,
                     stride_vt, stride_vh, stride_vd,
-                    HEAD_DIM, BLOCK_D, OUTPUT_F32, BLOCK_M, BLOCK_N, USE_TILE_MIX_HINT,
+                    HEAD_DIM, BLOCK_D, OUTPUT_F32, BLOCK_M, BLOCK_N, USE_FULL_SPLIT, USE_TILE_MIX_HINT,
                 )
 
         die_task_cursor += tasks_per_die
@@ -761,7 +790,8 @@ def _swa_m12_causal_dq_body(
             slot_in_wave = tl.where(w % 2 == 0, core_local, die_cores - 1 - core_local)
             local_task_id = w * die_cores + slot_in_wave - die_task_cursor
             if local_task_id >= 0 and local_task_id < tasks_per_die:
-                q_row = local_task_id // hq_group
+                # Descending q_row puts lightest Q rows (weight 1) in the tail wave
+                q_row = num_q_chunks - 1 - (local_task_id // hq_group)
                 hq_loc = local_task_id % hq_group
                 if GQA_INTERLEAVE:
                     hkv_loc = hq_loc % hkv_group
@@ -949,15 +979,13 @@ def _default_unit_flag() -> bool:
 
 
 def _get_fwd_autotune_configs():
-    uf = _default_unit_flag()
+    # Match M1.1 fast Fwd CV pipeline config (no extra unit_flag / no-l0c)
     return [
         triton.Config(
             {
                 "BLOCK_M": 128,
                 "BLOCK_N": 128,
                 "multibuffer": False,
-                "unit_flag": uf,
-                "limit_auto_multi_buffer_of_local_buffer": "no-l0c",
             }
         )
     ]
@@ -965,7 +993,17 @@ def _get_fwd_autotune_configs():
 
 def _get_bwd_autotune_configs():
     uf = _default_unit_flag()
+    # Single-loop single-Fixpipe Bwd has UB headroom to autotune multibuffer=True/False (matching M1.1)
     return [
+        triton.Config(
+            {
+                "BLOCK_M": 128,
+                "BLOCK_N": 128,
+                "multibuffer": True,
+                "unit_flag": uf,
+                "limit_auto_multi_buffer_of_local_buffer": "no-l0c",
+            }
+        ),
         triton.Config(
             {
                 "BLOCK_M": 128,
@@ -974,7 +1012,7 @@ def _get_bwd_autotune_configs():
                 "unit_flag": uf,
                 "limit_auto_multi_buffer_of_local_buffer": "no-l0c",
             }
-        )
+        ),
     ]
 
 
@@ -991,7 +1029,7 @@ def _swa_m12_causal_fwd_kernel_raw(
     NUM_Q_HEADS: tl.constexpr, NUM_KV_HEADS: tl.constexpr,
     GQA_INTERLEAVE: tl.constexpr, HEAD_DIM: tl.constexpr, BLOCK_D: tl.constexpr,
     OUTPUT_F32: tl.constexpr, BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr,
-    USE_TILE_MIX_HINT: tl.constexpr,
+    USE_FULL_SPLIT: tl.constexpr, USE_TILE_MIX_HINT: tl.constexpr,
 ):
     _swa_m12_causal_fwd_body(
         o_ptr, o_f32_ptr, lse_ptr, q_ptr, k_ptr, v_ptr, causal_band_ptr,
@@ -1003,11 +1041,14 @@ def _swa_m12_causal_fwd_kernel_raw(
         stride_kt, stride_kh, stride_kd,
         stride_vt, stride_vh, stride_vd,
         NUM_Q_HEADS, NUM_KV_HEADS, GQA_INTERLEAVE, HEAD_DIM, BLOCK_D,
-        OUTPUT_F32, BLOCK_M, BLOCK_N, USE_TILE_MIX_HINT,
+        OUTPUT_F32, BLOCK_M, BLOCK_N, USE_FULL_SPLIT, USE_TILE_MIX_HINT,
     )
 
 
-@triton.autotune(configs=_get_fwd_autotune_configs(), key=["HEAD_DIM", "NUM_Q_HEADS", "NUM_KV_HEADS"])
+@triton.autotune(
+    configs=_get_fwd_autotune_configs(),
+    key=["HEAD_DIM", "NUM_Q_HEADS", "NUM_KV_HEADS", "USE_FULL_SPLIT"],
+)
 @triton.jit
 def _swa_m12_causal_fwd_kernel(
     o_ptr, o_f32_ptr, lse_ptr, q_ptr, k_ptr, v_ptr, causal_band_ptr,
@@ -1020,7 +1061,7 @@ def _swa_m12_causal_fwd_kernel(
     stride_vt, stride_vh, stride_vd,
     NUM_Q_HEADS: tl.constexpr, NUM_KV_HEADS: tl.constexpr,
     GQA_INTERLEAVE: tl.constexpr, HEAD_DIM: tl.constexpr, BLOCK_D: tl.constexpr,
-    OUTPUT_F32: tl.constexpr, USE_TILE_MIX_HINT: tl.constexpr,
+    OUTPUT_F32: tl.constexpr, USE_FULL_SPLIT: tl.constexpr, USE_TILE_MIX_HINT: tl.constexpr,
     BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr,
 ):
     _swa_m12_causal_fwd_body(
@@ -1033,7 +1074,7 @@ def _swa_m12_causal_fwd_kernel(
         stride_kt, stride_kh, stride_kd,
         stride_vt, stride_vh, stride_vd,
         NUM_Q_HEADS, NUM_KV_HEADS, GQA_INTERLEAVE, HEAD_DIM, BLOCK_D,
-        OUTPUT_F32, BLOCK_M, BLOCK_N, USE_TILE_MIX_HINT,
+        OUTPUT_F32, BLOCK_M, BLOCK_N, USE_FULL_SPLIT, USE_TILE_MIX_HINT,
     )
 
 
@@ -1347,13 +1388,18 @@ def swa_m12_causal_fwd_impl(
     output_f32: bool = False,
     cv_knobs: Optional[Dict[str, Any]] = None,
     use_tile_mix_hint: bool = False,
+    use_full_split: Optional[bool] = None,
 ) -> Tuple[torch.Tensor, ...]:
     assert is_causal, "swa_m12_causal_fwd_impl is specialized for causal attention"
     assert global_window_size in (None, 0), "swa_m12_causal_fwd_impl does not use sink global_window"
 
     bsz = cu_q_lens.shape[0] - 1
-    _, num_q_heads, head_dim = q.shape
+    tot_q_toks, num_q_heads, head_dim = q.shape
     _, num_kv_heads, _ = k.shape
+    if use_full_split is None:
+        # Single continuous CV-pipelined loop for short/medium L (<=4K); 2-stage mask-free split for L > 4K
+        approx_chunks = (tot_q_toks // max(bsz, 1) + 127) // 128
+        use_full_split = approx_chunks > 32
     o = torch.zeros_like(q, memory_format=torch.contiguous_format)
     softmax_lse = torch.zeros((num_q_heads, q.shape[0]), dtype=torch.float32, device=q.device) + float("-inf")
     if softmax_scale is None:
@@ -1384,7 +1430,7 @@ def swa_m12_causal_fwd_impl(
             k.stride(0), k.stride(1), k.stride(2),
             v.stride(0), v.stride(1), v.stride(2),
             num_q_heads, num_kv_heads, gqa_interleave, head_dim, head_dim,
-            output_f32, bm, bn, use_tile_mix_hint,
+            output_f32, bm, bn, bool(use_full_split), use_tile_mix_hint,
             **launch_kwargs,
         )
     else:
@@ -1400,7 +1446,7 @@ def swa_m12_causal_fwd_impl(
             k.stride(0), k.stride(1), k.stride(2),
             v.stride(0), v.stride(1), v.stride(2),
             num_q_heads, num_kv_heads, gqa_interleave, head_dim, head_dim,
-            output_f32, use_tile_mix_hint,
+            output_f32, bool(use_full_split), use_tile_mix_hint,
             **launch_kwargs,
         )
     if output_f32:

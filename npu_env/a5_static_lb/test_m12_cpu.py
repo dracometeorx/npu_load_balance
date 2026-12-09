@@ -122,13 +122,16 @@ def test_ast_and_imports():
     assert len(fwd_cfgs) == 1
     assert fwd_cfgs[0].kwargs["multibuffer"] is False
     assert fwd_cfgs[0].kwargs["BLOCK_M"] == 128 and fwd_cfgs[0].kwargs["BLOCK_N"] == 128
+    assert "unit_flag" not in fwd_cfgs[0].kwargs
+    assert "limit_auto_multi_buffer_of_local_buffer" not in fwd_cfgs[0].kwargs
     assert "enable_hivm_auto_cv_balance" not in fwd_cfgs[0].kwargs
     bwd_cfgs = mod._get_bwd_autotune_configs()
-    assert len(bwd_cfgs) == 1
-    assert bwd_cfgs[0].kwargs["multibuffer"] is False
-    assert bwd_cfgs[0].kwargs["BLOCK_M"] == 128 and bwd_cfgs[0].kwargs["BLOCK_N"] == 128
+    assert len(bwd_cfgs) == 2
+    assert {c.kwargs["multibuffer"] for c in bwd_cfgs} == {True, False}
+    assert all(c.kwargs["BLOCK_M"] == 128 and c.kwargs["BLOCK_N"] == 128 for c in bwd_cfgs)
     import inspect
     assert inspect.signature(mod.swa_m12_causal_fwd_impl).parameters["use_tile_mix_hint"].default is False
+    assert inspect.signature(mod.swa_m12_causal_fwd_impl).parameters["use_full_split"].default is None
     assert inspect.signature(mod.swa_m12_causal_bwd_impl).parameters["use_tile_mix_hint"].default is False
 
 
@@ -154,9 +157,10 @@ def test_dual_die_zigzag_and_affinity():
         hq_group = hq_num // 2
         gqa_group = hq_num // hkv_num
 
-        # 1) Fwd / dQ coordinate bijection + die affinity
+        # 1) Fwd / dQ coordinate bijection + die affinity + descending q_row balance
         seen_q = set()
         expected_q = set()
+        q_core_loads = [0] * n_programs
         for b_id, (q_len, _) in enumerate(seqs):
             nq = _cdiv(q_len, bm)
             for q_row in range(nq):
@@ -176,7 +180,7 @@ def test_dual_die_zigzag_and_affinity():
                     slot = core_local if (w % 2 == 0) else (die_cores - 1 - core_local)
                     local_id = w * die_cores + slot - cursor
                     if 0 <= local_id < tasks_per_die:
-                        q_row = local_id // hq_group
+                        q_row = nq - 1 - (local_id // hq_group)
                         hq_loc = local_id % hq_group
                         if gqa_interleave:
                             hkv_loc = hq_loc % h_die
@@ -191,8 +195,17 @@ def test_dual_die_zigzag_and_affinity():
                         key = (b_id, hq, q_row)
                         assert key not in seen_q, f"Duplicate Fwd/dQ task {key}"
                         seen_q.add(key)
+                        q_core_loads[pid] += q_row + 1
                 cursor += tasks_per_die
         assert seen_q == expected_q
+        if len(seqs) == 1:
+            L = seqs[0][0]
+            q_mean = sum(q_core_loads) / n_programs
+            q_max_over_mean = max(q_core_loads) / q_mean
+            if L == 1024:
+                assert q_max_over_mean <= 1.04, f"L=1024 Fwd/dQ desc max/mean={q_max_over_mean}"
+            elif L >= 4096:
+                assert q_max_over_mean <= 1.005, f"L={L} Fwd/dQ desc max/mean={q_max_over_mean}"
 
         # 2) dK/dV coordinate bijection + die affinity + Split-Q partition + balance
         seen_kv = set()
