@@ -104,10 +104,11 @@
 | **工程交付周期** | 需深度改造 `triton-ascend` + `AscendNPU-IR` `SplitMixKernel` / `SyncSolver`（中大型底座工程） | 直接落在 `torch_npu._inductor`（M2.1–M2.4），不依赖改 `BiShengIR` 即可全量交付并支持 ACL Graph |
 | **真正适合动态窃取的场景** | 启动前**无法预知**负载的场景（MoE 动态路由、核内动态早停、异构降频自愈） | 启动前 **`BlockMask` 已 100% 已知每个 tile 工作量**的全部 Attention（Causal / SWA / Sink / FlexAttention） |
 
-### 行动项（给所有后续 Agent）
+### 行动项（给所有后续 Agent — 2026-12-10 最新排期同步）
 1. **停止继续探索“在现有 `triton-ascend` 上用原子指令做 Attention 动态任务窃取”**。
-2. **主线进入 Phase 1（`torch_npu._inductor` M2.1 → M2.2 → M2.3 → M2.4）**，按 [`COMPILER_LB_MASTER_PLAN.md`](./COMPILER_LB_MASTER_PLAN.md) 推进。
-3. **底座支线（M3.3）**：以本文第 2–4 节的 `.ttadapter` / `kernel.npuir.mlir` 铁证与上游 Issue 关联为基础，整理提交 `triton-ascend` / `AscendNPU-IR` 演进 RFC。
+2. **P0（Phase 1 `torch_npu._inductor` M2.1–M2.4）暂缓启动**：在总部领导完成长期规划评审（锁定目标软件基线与跨团队分工）前，**所有 Agent 暂不启动 Inductor 大规模源码改造**。
+3. **P1（由其他 Agent 负责收尾）**：待 `ascend-950pr` 有非 5 号健康空卡时，仅补跑 `3.6.0.post2` 最小冒烟与 **`cas_vec`/`cas_simt` 安全探针**（严禁运行 `cas_mix` / `add_masked` / `xchg_lock`），并拉回 `ir_compile_{322,360}.json` 与 `b64_dkdv_probe` 归档。
+4. **P2（已完成，供总部汇报与底层团队对接）**：底层编译器 M3.1–M3.5 RFC 工程包已沉淀至 **[`P2_COMPILER_INSIGHTS_AND_RFCS.md`](./P2_COMPILER_INSIGHTS_AND_RFCS.md)**，提报总部长期提案已沉淀至 **[`HQ_LEADERSHIP_PROPOSAL.md`](./HQ_LEADERSHIP_PROPOSAL.md)**，最新排期已同步至 [`COMPILER_LB_MASTER_PLAN.md`](./COMPILER_LB_MASTER_PLAN.md)。
 
 ---
 
