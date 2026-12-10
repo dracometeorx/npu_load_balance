@@ -13,12 +13,10 @@
 随着大模型训练与长上下文推理广泛引入 **FlexAttention 任意动态 Mask**（Causal、SWA+Sink、Document Packing、Text+Image、3D Video），如何把“单类算子的手工调优经验”沉淀到编译器中，使任意 Mask 在 Ascend A5 上稳定跑出高 MFU，存在两条路线争论：**① 类 GPU 硬件原子动态任务窃取** vs **② 设备端零 D2H 确定性调度 + 模板升级**。
 
 ### 四条实机钉死的结论
-1. **现状编译器路径存在“结构性断档”，无法直接靠参数调优弥补**：`torch_npu 2.7.1.post11` Inductor 路径比满血 A5 算子慢 **6.85× – 25.84×**（`L=4K–16K`），显式 split/reduce 与 `mask_in` 在 `128×128` 下稳定炸 UB（**`312.75 – 512.5 KiB > 248 KiB`**），Host CPU 装箱在新鲜 Mask（`K=1`）下因 `0.4–0.6 ms` D2H 同步反超输给 Round-Robin **`5%–22%`**。
-2. **动态任务窃取在当前 Triton 栈明确 `NO-GO`，但非 A5 硬件死结**：经 `triton-ascend 3.2.2` 与 `3.6.0.post2`（固定 CANN `9.1.0`）双版本 IR 穿刺，标量原子仍回退至有序 `sync_block_lock`（28 核串行或循环内死锁）且 CV-Mix 失步。但**纠偏证明**：A5（`dav-3510`）硬件已配齐 **`3 KiB SSBuffer` + Mode 4 `PIPE_S` + `PIPE_S` 标量硬件原子**，问题 100% 属 `triton-ascend / AscendNPU-IR` 软件对接缺口（社区 Issue #1010 / MR #5280 / MR #5297 / PR #1865 已在修）。
-3. **双轨分工才是长期最优解（避免走弯路）**：
-   - **Attention（启动前 `BlockMask` 已知全部块权重）→ 主攻 `torch_npu._inductor` 设备端双 Die 确定性规划（M2.1–M2.4）**：零 D2H、零 GM 原子竞争、天然保双 Die L2 亲和并支持热点列切分（Stream-K / Split-Q）与 ACL Graph。
-   - **不可预测负载（MoE 动态路由 / 核内早停 / 异构降频）→ 并行推动 `triton-ascend / AscendNPU-IR` 底层能力（M3.1–M3.5）**：既修通 A5 `PIPE_S` 原子与 `SSBuffer`（M3.3），也根治跨循环 UB 翻倍/CV 断流（M3.1）、2D 广播爆 UB（M3.2）等全生态共性瓶颈。
-4. **实机天花板已被原型证明**：基于同套物理规律的手工/原型实机已做到 **`4K dkdv 86.76% MFU`（`CV=0.005`）**、双 Die L2 亲和在 `52K` 功耗墙下白捡 **`+72~+136 MHz` 持续核频（3 核提速 `11.8%`）**、设备端规划器耗时仅 **`5.6–15.5 µs`**（`fresh-schedule` 整步缩时 **`29%–63.7%`**）且 **ACL Graph 6/6 回放地址稳定**。
+1. **现状编译器路径存在“结构性断档”，已逐行定位至 BiShengIR IR 级根因**：`torch_npu 2.7.1.post11` Inductor 路径比满血 A5 算子慢 **6.85× – 25.84×**（`L=4K–16K`），Host CPU 装箱在新鲜 Mask（`K=1`）下因 `0.4–0.6 ms` D2H 同步反超输给 Round-Robin **`5%–22%`**；显式 split/reduce 与 `mask_in` 在 `128×128` 下稳定编译失败（UB **`312.75–512.5 KiB > 248 KiB`**、L0C **`384.0 KiB > 256 KiB`**）——诊断 dump 已证明主凶并非算法不能算，而是 **BiShengIR 三重放大效应**（`i64` 标量比较将 2D 张量拓宽至 128 KiB、`[hivm-bind-sub-block]` 失败回退令 AIV 压力翻倍、多顺序循环 L0C/Fixpipe 槽位未合并），**可通过 5 项靶向编译器 RFC（M3.1–M3.5）系统性根治**。
+2. **动态任务窃取在当前 Triton 栈明确 `NO-GO`，但非 A5 硬件死结**：经 `triton-ascend 3.2.2` 与 `3.6.0.post2`（固定 CANN `9.1.0`）双版本 IR 穿刺，标量原子仍回退至有序 `sync_block_lock`（28 核串行或循环内死锁）且 CV-Mix 失步（且 `3.2.2` DLTI `ARCH` 元数据仍标着旧 `dav-c310`）。但**纠偏证明**：A5（`dav-3510`）硬件已配齐 **`3 KiB SSBuffer` + Mode 4 `PIPE_S` + `PIPE_S` 标量硬件原子**，问题 100% 属 `triton-ascend / AscendNPU-IR` 软件对接缺口（社区 Issue #1010 / MR #5280 / MR #5297 / PR #1865 已在修）。
+3. **跨架构本质决定：A5 必须走「双范式编译器」，不能盲抄 NVIDIA GPU**：A5 仅有 **28 个 Cube 核组**、**1:2 分离式 CV** 与 **TDP 受限的双 Die L2**——① 对于**启动前 `BlockMask` 已知全部块权重的 Attention**，28 核全局调度表极小（`5.6–15.5 µs` 即可算完），**`torch_npu._inductor` 设备端双 Die 确定性规划（M2.1–M2.4）** 在零 GM 原子竞争、双 Die 亲和与热点 Stream-K 切分上结构性优于 GPU 式动态窃取；② 对于**运行前未知负载的场景（MoE 动态路由 / 核内早停 / 异构降频）**，再由 **`triton-ascend / AscendNPU-IR`（M3.1–M3.5）** 接通 `PIPE_S` 原子 + `SSBuffer` 动态调度。
+4. **实机天花板与 Day-1 复现包已完备**：基于同套物理规律的手工/原型实机已做到 **`4K dkdv 86.76% MFU`（`CV=0.005`）**、双 Die L2 亲和在 `52K` 功耗墙下白捡 **`+72~+136 MHz` 持续核频（3 核提速 `11.8%`）**、设备端规划器耗时仅 **`5.6–15.5 µs`**（`fresh-schedule` 整步缩时 **`29%–63.7%`**）且 **ACL Graph 6/6 回放地址稳定**；5 项编译器 RFC 的 **Day-1 最小复现脚本与诊断产物**已全部整理至 [`P2_COMPILER_INSIGHTS_AND_RFCS.md` §四](./P2_COMPILER_INSIGHTS_AND_RFCS.md#四给底座编译器团队的-day-1-复现与验证矩阵)。
 
 ---
 

@@ -1,111 +1,192 @@
 # Ascend A5（`dav-3510`）底层编译器深度洞察与 M3.1–M3.5 RFC 工程包
 
-> **文档定位**：P2 阶段核心技术交付物——将本项目在 `flex_study`、`a5_lb_experiments`、`a5_static_lb` 与 `Gate 0` 中沉淀的真实 A5 硬件规律与编译 IR 铁证，提炼为 **5 项面向 `triton-ascend` / `AscendNPU-IR (BiShengIR)` 底座团队的可落地 RFC**。  
+> **文档定位**：P2 阶段深挖技术交付物——把本项目在 `flex_study`、`a5_lb_experiments`、`a5_static_lb`、`ub-retest` 与 `Gate 0` 中沉淀的真实 A5 硬件规律、**逐行 BiShengIR / `.ttadapter` 诊断铁证**与 **`torch_npu._inductor` 源码分析**，提炼为 **5 项面向 `triton-ascend` / `AscendNPU-IR (BiShengIR)` 底座团队的可直接立案 RFC 与 Day-1 复现矩阵**。  
 > **硬件与范围红线**：**仅面向 Ascend A5（`Ascend950PR_9579` / `950DT`，架构版本 `dav-3510` / `__NPU_ARCH__=3510`）**；严禁套用 Atlas A2/A3（`2201`）的旧约束；实机基线固定 **CANN `9.1.0`**。  
 > **交叉文档**：跨 Agent 事实基线见 [`GATE0_A5_ATOMICS_AND_CV_SYNC_FINDINGS.md`](./GATE0_A5_ATOMICS_AND_CV_SYNC_FINDINGS.md)；长期总规划见 [`COMPILER_LB_MASTER_PLAN.md`](./COMPILER_LB_MASTER_PLAN.md)；总部决策提案见 [`HQ_LEADERSHIP_PROPOSAL.md`](./HQ_LEADERSHIP_PROPOSAL.md)。
 
 ---
 
-## 一、A5（`dav-3510`）硬件真相基线（打破旧架构惯性）
+## 一、A5（`dav-3510`）硬件真相基线 & 编译器 Target 元数据异常
 
-在讨论任何编译器改造前，必须先用 CANN `9.1.0` 容器实证与华为 `npu_arch_3510` 官方规范，清理从 Atlas A2/A3（`2201`）延续下来的错误架构假设：
+### 1.1 A5 真实硬件能力表（清理 A2/A3 旧认知）
 
 | 硬件维度 | A2/A3（`2201`）旧认知 | **Ascend A5（`dav-3510`）真实硬件能力** | 一手证据与架构意义 |
 | :--- | :--- | :--- | :--- |
 | **AIC ↔ AIV 核组通信** | 核间控制与数据必须绕 GM/L2 | **新增 3 KiB 片上 `SSBuffer`（`__ssbuf__`，基址 `0`）**，原生支持 `1 AIC : 1 AIV` 与 `1 AIC : 2 AIV` 片上标量/控制 Ring FIFO | 容器 `/usr/local/Ascend/cann/include/pto/npu/a5/TPush.hpp:331`（`pushVec2CtrlFiFo`）；不再为传动态标量绕 GM |
 | **AIC ↔ AIV 同步粒度** | 核间同步易阻塞计算流水 | **`CrossCoreSetFlag` Mode 4** 支持 AIC 与单个 AIV0/AIV1 点对点同步（`flagId 0–31`），支持 **`PIPE_S` 单流水线**（等待 `PIPE_S` 不阻塞 `PIPE_M/V/FIX`） | 核组内部传递动态任务号可做到不打断 Cube/Vector 主计算流水 |
 | **非纯 SIMT 标量原子** | 缺硬件支持或依赖软件锁 | 新增 SIMD 标量硬件原子 C API（`asc_atomic_add/cas/exch` 等，跑在 **`PIPE_S`** 上）；注意**绕过 DCache**，需配 `asc_dcci_single` + `asc_sync_data_barrier(DSB_ALL)` | 配合 `--enable-simd-simt-mix-compile`，A5 具备“无软件锁动态队列”的完整硬件原语 |
-| **片上缓冲与数据通路** | `L0C/UB` 通道受限 | UB 物理 `256 KiB`（用户可用 **`248 KiB`**），新增 **`L0C -> UB`**（`PIPE_FIX`, `128 B/cycle`）与 **`UB <-> L1`**（`PIPE_MTE1/MTE3`, `128 B/cycle`） | UB 仍是 `128×128` 融合算子最紧的资源红线，跨循环/冗余张量物化极易踩爆 |
+| **片上缓冲与数据通路** | `L0C/UB` 通道受限 | UB 物理 `256 KiB`（用户可用 **`248 KiB`**），L0C **`256 KiB`**，L1 **`512 KiB`**（`524,288` B，注：见下节 `L1_SIZE` DLTI 差异），新增 **`L0C -> UB`**（`PIPE_FIX`, `128 B/cycle`）与 **`UB <-> L1`**（`PIPE_MTE1/MTE3`, `128 B/cycle`） | UB 与 L0C 是 `128×128` 融合算子最紧的硬件红线，任何冗余中间张量物化都极易溢爆 |
 | **双 Die L2 拓扑** | 单池均匀假设 | **128 MiB 双 Die 共享 L2**（物理核 **`0–13` / `14–27`** 半区亲和）；TDP 功耗墙下带宽/跨 Die 流量直接影响实际持续核频 | M1.2 R2 实测仅凭 `H_kv` 半区亲和就把 `aic_mte2` 压低 `3–10 pp`、长序列核频抬高 `+72 ~ +136 MHz` |
 
-**总判断**：我们在 Gate 0 中遇到的原子降级、CV 失步、死锁、`312–512 KiB` UB 溢出、多循环 CV 断流，**100% 属于 `triton-ascend` / `AscendNPU-IR (BiShengIR)` 的编译器工程缺口，而非 A5 硬件缺陷**。
+### 1.2 从 BiShengIR 诊断 Dump 捕获的 `dlti.target_system_spec` 异常线索
+
+在 [`f128_window_maskout_off.log`（第 511 行）](../../torch_npu_post11/results/ub-retest/diagnostics/f128_window_maskout_off.log#L511) 中，BiShengIR (`triton-ascend 3.2.2`) 打印的真实 DLTI 设备描述为：
+
+```mlir
+module attributes {
+  dlti.target_system_spec = #dlti.target_system_spec<"NPU" : #hacc.target_device_spec<
+    #dlti.dl_entry<"AI_CORE_COUNT", 28 : i32>,
+    #dlti.dl_entry<"CUBE_CORE_COUNT", 28 : i32>,
+    #dlti.dl_entry<"VECTOR_CORE_COUNT", 56 : i32>,
+    #dlti.dl_entry<"UB_SIZE", 2031616 : i32>,        // = 248 KiB
+    #dlti.dl_entry<"L1_SIZE", 4194304 : i32>,        // = 512 KiB
+    #dlti.dl_entry<"L0A_SIZE", 524288 : i32>,
+    #dlti.dl_entry<"L0B_SIZE", 524288 : i32>,
+    #dlti.dl_entry<"L0C_SIZE", 2097152 : i32>,       // = 256 KiB
+    #dlti.dl_entry<"MINIMAL_D_CACHE_SIZE", 262144 : i32>,
+    #dlti.dl_entry<"MAXIMUM_D_CACHE_SIZE", 983040 : i32>,
+    #dlti.dl_entry<"ARCH", "dav-c310">>>,
+  hacc.target = #hacc.target<"Ascend950PR_9579">, ...
+}
+```
+
+> **架构提示**：外层 `hacc.target` 标注为 `Ascend950PR_9579`，但 `dlti.target_system_spec` 内部 `ARCH` 仍写着 `"dav-c310"`；而华为官方最新 `Ascend950PR` 文档架构代号已规范为 `dav-3510`。底座团队核查 `triton-ascend 3.2.2` vs `3.6.0.post2` 时应重点审计 target descriptor 是否存在新旧架构代号混用、导致某些 `3510` 专属 Pass（如 `SSBuffer` / `PIPE_S` 同步 / `sub-block` 规则）未正确激活。
 
 ---
 
-## 二、5 项底层编译器 RFC 详单（M3.1 – M3.5）
+## 二、Ascend A5 vs NVIDIA Hopper/Blackwell：为什么必须建「双范式编译器」
 
-### RFC-M3.1：跨顺序循环的 Fixpipe/L0C 生命周期合并与 CV 软流水衔接
+结合 [`05_npu_a5_synthesis_and_roadmap.md`](../../../research/complex_mask_load_balancing/05_npu_a5_synthesis_and_roadmap.md) 的跨架构研究与本项目实测，A5 相对于百核 GPU 有 **4 个决定性物理差异**：
 
-- **目标模块**：`AscendNPU-IR` / BiShengIR HIVM 内存规划（`PlanMemory`）与 CV 流水调度 Pass
-- **实机量化损失与仓库证据**：
-  - **Fwd 多段循环断流**：[`m12_m13_round1_analysis.md`](./m12_m13_round1_analysis.md) & [`m13_swa_r2_report.md`](./m13_swa_r2_report.md) 实证，将仅 9–10 块的 SWA 窗口拆成 3 段（`G=0`：`p_left + full + p_right`）或 4 段（`G=16`：`gw + p_left + full + p_right`）顺序 `for` 循环累加同一 `acc` 后，`fwd` 在 `4K/16K/52K` 上分别固定退步 **`+28.3%`（`G=0`）** 和 **`+51.8% ~ +52.9%`（`G=16`）**。合并回无分支单循环（恢复 `inter_cache_num=2, intra_cache_num=3`）后，`L52000_W2048_G16` 的 `fwd MFU` 立刻从 **`43.89%` 跃升至 `57.27%`（`+13.38 pp`，省 `1,214 µs`）**。
-  - **Bwd 多段循环 UB 翻倍**：在 M1.2/M1.3 开发中（`2fc67c6` 提交记录），`dkdv` / `dq` 只要存在 2 个及以上顺序 `for` 循环累加同一组输出，BiShengIR 就为每个循环独立分配 Fixpipe UB staging buffer，叠加 `128×128` 底盘直接突破 `248 KiB` 上限；强制收敛成单循环后 UB 才回到安全线内并重新解锁 `multibuffer=True`。
-- **编译器根因**：
-  1. HIVM 内存复用未能跨相邻 `scf.for` 合并绑定到同一输出累加器（`L0C -> UB` Fixpipe staging）的临时缓冲区生命周期；
-  2. `inter_cache_num=2` 跨循环边界缺少预取衔接（prologue/epilogue 合并），导致每个子循环结尾必须完全排空 Cube–Vector 流水线再重启。
-- **改造建议**：
-  1. 在 `PlanMemory` 中对同一累加变量（同一 `memref` 或 SSA iter_arg 目标）的互斥顺序循环合并 Fixpipe staging buffer 槽位；
-  2. 在单循环/少迭代 `scf.for` 之间引入 **Loop-Boundary Pipeline Chaining**（或当内层分支纯逻辑可控时，提供编译器级轻量循环合并 Hint），让 `full` + `partial` 分段免于付出流水排空代价。
-- **生态外溢价值**：所有变长/分段矩阵算子（FlashAttention Prefix+Local、MoE GroupGEMM 分段、PagedAttention Context+Tail）均直接受益，不再被迫为了绕开编译器而手写带掩码的单大循环。
+1. **核心数少 5×，波次与长尾放大 5×**：A5 只有 **28 个 Cube 核组**（vs H100 132 SM / B200 148 SM），这意味着：① `32 % 28 = 4` 的波次量化和 `KV0` 单点长尾比 GPU 更致命；② 反过来，**28 个核意味着整个调度表只有 28 行 CSR 偏移**，设备端确定性规划极其轻量（实测仅 `5.6–15.5 µs`）。
+2. **1:2 分离式 CV 架构要求 `sub-block` 正常切分**：正常情况下 1 个 Cube + 2 个 Vector 协作时，每个 Vector 核只扛半块（`64×128`），UB 压力减半。一旦 `[hivm-bind-sub-block]` 失败回退（`revert`），UB 占用瞬间翻倍，直接把原本合乎预算的算子推下 `248 KiB` 悬崖。
+3. **双 Die 共享 L2 + TDP 功耗墙对跨 Die 流量极度敏感**：H100 无需手动区分布局即可跑高频率；而 A5 在 `L=52K` 功耗墙下，如果像默认全局调度那样跨 `0–13 / 14–27` 半区打散 `H_kv`，不仅 `aic_mte2` 飙升，还会拖低持续核频 `72–136 MHz`。
+4. **物理分层的独立片上存储（UB `248 KiB` / L0C `256 KiB` 不可互换）**：CUDA 上多占点寄存器或 SMEM 往往只是降占用率（occupancy）仍可运行；而 A5 上多物化 1 张 `128×128×fp32/i64` 缓冲就会直接在编译期报 `ub overflow` 或 `cc overflow` **硬失败（`NoValidChoicesError`）**。
+
+**双范式协同结论**：
+- **范式 A（`torch_npu._inductor` 设备端双 Die 确定性规划）** → 服务 **Attention / 静态可预知稀疏图**（0 原子竞争、0 `DSB_ALL`、原生锁双 Die、天然支撑热点 Stream-K 切分与 ACL Graph）。
+- **范式 B（`triton-ascend / AscendNPU-IR` `PIPE_S` 标量原子 + `SSBuffer` 动态调度）** → 服务 **MoE 动态路由 / 早停 / 变长不可预知算子**（即使将来 M3.3 修通，也不应拿它去硬替 Attention 的范式 A）。
 
 ---
 
-### RFC-M3.2：`TritonToLinalg` / HIVM 2D 广播与掩码表达式分条求值（Strip-Mining）
+## 三、5 项底层编译器 RFC 详单（附逐行 IR 铁证与修复蓝图）
 
-- **目标模块**：`triton-ascend` `TritonToLinalg` + BiShengIR UB 优化 Pass
-- **实机量化损失与仓库证据**：
-  - [`npu_env/torch_npu_post11/results/ub-retest/old_failures.json`](../../torch_npu_post11/results/ub-retest/old_failures.json)（`post8` + `triton-ascend 3.2.2`）：开启 `128×128` 反向 `mask_in` 时，`b128x128_text_image` 编译失败，UB 需求 **`512.5 KiB > 248.0 KiB`**；`b128x128_window` 需求 **`448.5625 KiB > 248.0 KiB`**。
-  - [`npu_env/torch_npu_post11/results/ub-retest/summary.json`](../../torch_npu_post11/results/ub-retest/summary.json)（`torch_npu 2.7.1.post11` + `triton-ascend 3.2.2`）：`mask_out_off` 下，`b128_text_image` 与 `b128_window` 在 `backward_0` 报 `cc` (L0C) 溢出 **`384.0 KiB > 256.0 KiB`**；`f128_window` 在 `forward_0` 报 UB 溢出 **`358.0625 KiB > 248.0 KiB`**。
-  - [`npu_env/flex_study/B12_ANALYSIS_HANDOFF.md`](../../flex_study/B12_ANALYSIS_HANDOFF.md#L10)：`post11` 显式 split/reduce 两条路径编译失败，UB 需求 **`312.75 KiB > 248.0 KiB`**，使官方 Inductor 负载均衡 split 路径在短序列彻底不可用。
-- **编译器根因**：
-  - `mask_mod`（如 `(q_offs[:, None] >= k_offs[None, :]) & (doc_q[:, None] == doc_k[None, :])`）由多个 `1D -> 2D` 广播的 `int32`/`float32` 张量与逻辑运算组成；在 `128×128` 下每张未紧缩的 `int32` 2D 中间张量就占 `64 KiB` UB，编译器在 `linalg.generic` 物化多张 2D 缓冲后再执行比较，瞬时叠爆 `248 KiB` UB。
-- **改造建议**：
-  1. 在 UB bufferization 前识别由 `1D` 向量广播构造的逐元素比较/位运算表达式树，自动执行 **Sub-Tile Strip-Mining（分条求值）+ 立即 Bool 紧缩融合**，将整个 `mask_mod` 子图峰值 UB 从 `128–256 KiB` 压至 `<= 16–32 KiB`；
-  2. 为 `score_mod` 与复杂表达式引入基于精确 UB 活跃度估算的 **Tile 自适应回退提示**（防止静默编译崩溃）。
-- **生态外溢价值**：直接拯救 `torch.compile(flex_attention)` 在任意动态 `score_mod`（如 ALiBi / Softcap / 相对位置偏置，无法纯靠 `mask_out` 外提绕过）下的 `128×128` 性能，同时惠及各类广播融合 Reduction / Softmax Kernel。
+### RFC-M3.1：跨顺序循环的 Fixpipe / L0C 生命周期合并与 CV 软流水衔接
+
+- **目标模块**：`AscendNPU-IR` / BiShengIR HIVM `PlanMemory`、`PlanL0C` 与 CV 流水调度 Pass
+- **实机与诊断 IR 铁证**：
+  1. **Fwd 多段循环 CV 断流**：[`m12_m13_round1_analysis.md`](./m12_m13_round1_analysis.md) 与 [`m13_swa_r2_report.md`](./m13_swa_r2_report.md) 实证，把仅 9–10 块的 SWA 窗口拆成 3 段（`G=0`）或 4 段（`G=16`）顺序 `scf.for` 循环后，`fwd` 分别稳定退步 **`+28.3%`** 与 **`+51.8% ~ +52.9%`**；收拢回单循环恢复 `inter_cache_num=2, intra_cache_num=3` 后，`L52000_W2048_G16` 的 `fwd MFU` 立刻从 **`43.89%` 跳升至 `57.27%`（`+13.38 pp`，单核省 `1,214 µs`）**。
+  2. **Bwd 多路累加触发 L0C (`cc`) `384.0 KiB > 256.0 KiB` 溢爆**：在 [`b128_text_image_maskout_off.log`](../../torch_npu_post11/results/ub-retest/diagnostics/b128_text_image_maskout_off.log#L867-L1211)（`L48753`）中，`flex_attention_backward` 在 `128×128` 下同时挂载 **32 个 `hivm.tightly_coupled_buffer<0..31>`**：
+     - 反向主循环内多个 **`memref<2x128x128xf32, #hivm.address_space<ub>>`**（每份双缓冲占 **`128 KiB`**）与 **`memref<2x8x8x16x16xbf16, #hivm.address_space<cbuf>>`** 并存；
+     - 多个 **`hivm.hir.mmadL1 {hivm.remain_in_l0c}`**（如 L1167、L1986）将多份中间结果锁在 `L0C` 中未及时合并生命周期，最终在 L48753 报错：
+       `error: cc overflow, requires 3145728 bits while 2097152 bits available!`（**`384.0 KiB > 256.0 KiB`**）。
+  3. **M1.2/M1.3 Bwd 实测验证**（`2fc67c6`）：`dkdv` / `dq` 只要存在 2 段以上顺序循环累加同一组输出，HIVM 即重复分配 Fixpipe UB staging buffer 直接溢爆 `248 KiB`；收拢为 1 个循环后 UB 立刻回落并解锁 `multibuffer=True`（使 `4K dkdv` 冲上 `86.76% MFU`）。
+- **编译器根因**：`PlanMemory` / `PlanL0C` 未能识别跨互斥顺序循环或共用同一个 SSA `iter_arg` 输出矩阵的缓冲区生命周期等价性，同时也缺少跨连续 `scf.for` 边界的 `inter_cache_num` prologue/epilogue 流水衔接。
+- **工程改造建议**：
+  1. 在 `hivm-plan-memory` 中对“写入同一个最终累加输出且执行期不重叠的顺序 `scf.for`”合并 Fixpipe UB staging 与 L0C `remain_in_l0c` 缓冲槽位；
+  2. 为相邻 `scf.for` 提供循环边界 CV 流水衔接（Prefetch Chaining），或支持轻量 `if/loop` 融合，消除 `full + partial` 分段时 2 次流水排空损耗。
+
+---
+
+### RFC-M3.2：`TritonToLinalg` / HIVM「三重放大 UB 溢爆」根治（`358–512.5 KiB > 248 KiB`）
+
+- **目标模块**：`triton-ascend` `TritonToLinalg` + BiShengIR UB 优化与类型提升 Pass
+- **实机量化清单**：
+  - `old_failures.json` (`post8`): `b128x128_text_image` UB **`512.5 KiB`**；`b128x128_window` UB **`448.5625 KiB`**；
+  - `summary.json` (`post11`): `f128_window` `forward_0` UB **`358.0625 KiB` (`2,933,248 bits > 2,031,616 bits`)**；
+  - `B12_ANALYSIS_HANDOFF.md`: `post11` `L=1024` 显式 split/reduce UB **`312.75 KiB > 248.0 KiB`**。
+- **逐行 BiShengIR 铁证解剖（为什么 `f128_window` 简单的滑动窗口会在 UB 里暴涨到 `358 KiB`？）**：
+  在 [`f128_window_maskout_off.log` 第 656–680 行](../../torch_npu_post11/results/ub-retest/diagnostics/f128_window_maskout_off.log#L656-L680) 中，一个简简单单的 `(q >= k) & (q - k <= window_size)` 在 BiShengIR 里触发了 **三重内存放大陷阱**：
+
+```mlir
+// 1) 1D->2D 显式广播物化 (128x128xi32 = 64 KiB)
+%85 = hivm.hir.vbrc {hivm.tcore_type = #hivm.tcore_type<VECTOR>}
+        ins(%arg22 : tensor<1x128xi32>) outs(%37 : tensor<128x128xi32>) broadcast_dims = [0]
+%88 = hivm.hir.vsub ins(%expanded_8, %arg22 : tensor<128x1xi32>, tensor<1x128xi32>)
+        outs(%37 : tensor<128x128xi32>) broadcast = [0, 1] -> tensor<128x128xi32>
+
+// 2) 【致命陷阱 1】标量参数 window_size 是 i64，编译器竟把整张 128x128 差值矩阵拓宽为 i64 (= 128 KiB UB!)
+%90 = hivm.hir.vcast {enable_overflow = true, ...}
+        ins(%88 : tensor<128x128xi32>) outs(%89 : tensor<128x128xi64>) -> tensor<128x128xi64>
+%91 = memref.load %reinterpret_cast_9[%c0] : memref<1xi64, strided<[1]>>
+%92 = hivm.hir.vcmp ins(%90, %91 : tensor<128x128xi64>, i64) outs(%86 : tensor<128x128xi1>) compare_mode = <le>
+
+// 3) 【致命陷阱 2】掩码选择之后又用 2D vbrc 广播一个整型常量 0x7fffffff (+64 KiB UB!)
+%97 = hivm.hir.vbrc {hivm.tcore_type = #hivm.tcore_type<VECTOR>}
+        ins(%c2147483647_i32 : i32) outs(%37 : tensor<128x128xi32>) -> tensor<128x128xi32>
+%98 = hivm.hir.vand ins(%96, %97 : tensor<128x128xi32>, tensor<128x128xi32>) outs(%37 : tensor<128x128xi32>)
+```
+
+  更致命的是第 497 行：**`[hivm-bind-sub-block] revert triton_flex_attention_mix_aiv: bubble-up or verification failed`**（贯穿全部 10 组候选配置）！这导致原本该分摊到 2 个 AIV 核上的 `64×128` 直接失效、整张 **`128×128`** 压在单个 AIV 上，使上述所有 `i64`（128 KiB）和 `f32`/`i32`（64 KiB）UB 缓冲直接 **×2 翻倍**，叠出 `358.0625 KiB` 溢出！
+
+- **3 步精准编译器改造方案**：
+  1. **Scalar-Narrowing Before 2D Broadcast（标量比对降位宽）**：当 `2D i32` 张量与标量 `i64` 做 `cmp`（如 `q - k <= W_i64`）时，将 `i64` 标量截断/钳位并下沉为 `i32` 标量比较，严禁把整个 `128×128` 2D 张量 `vcast` 成 `128 KiB` 的 `i64`；
+  2. **1D-Broadcast Expression Strip-Mining（分条求值 + Bool 紧缩）**：将由 `1D` 向量构造的 `mask_mod` / `score_mod` 比较表达式按小条（如 `16×128` 或 `32×128`）求值并紧缩为 `i1` / 位图，把峰值 UB 从 `128–256 KiB` 压至 `<= 16–32 KiB`；
+  3. **Scalar-Vector Intrinsic Folding**：`vand(x, cst_i32)` 直接使用标量-向量指令形式，消灭冗余的 2D `vbrc %c2147483647_i32`（立省 64 KiB UB）。
 
 ---
 
 ### RFC-M3.3：A5 `PIPE_S` 标量硬件原子 Lowering 与 `SplitMixKernel` `SSBuffer` 核组广播
 
-- **目标模块**：`Ascend/triton-ascend`（`LoadStoreConverter.cpp` / `AtomicRMWConverter` / `SSBuffer`）+ `Ascend/AscendNPU-IR`（`SplitMixKernel` / `SyncSolver`）
-- **实机与 IR 量化铁证**（跨 `3.2.2` 与 `3.6.0.post2`）：
-  - **Stage 0 实机（`3.2.2`）**（[`npu_env/a5_lb_experiments/REPORT.md`](../../a5_lb_experiments/REPORT.md#L5-L15)）：28 核并发 `tl.atomic_add` 领 `256` 任务，Vector 核实测 **重领 27、漏领 27**；CV Mix 核 **重领 23、漏领 231（仅 2 个恰领一次）**；`.ttadapter` 在原子 store 前先做 `memref.copy` 到局部缓冲再返回旧拷贝。
-  - **Gate 0 双版本 IR 穿刺（`3.2.2` vs `3.6.0.post2`）**（[`GATE0_A5_ATOMICS_AND_CV_SYNC_FINDINGS.md`](./GATE0_A5_ATOMICS_AND_CV_SYNC_FINDINGS.md#L41-L50) & [`probe_gate0_atomics.py`](../../a5_lb_experiments/probe_gate0_atomics.py)）：
-    - `cas_vec` / `cas_simt`：两版本均未走硬件 CAS，而是 `memref.copy + linalg.generic` + 把有序 `hivm.hir.sync_block_lock` 外提到整个 `scf.while` 外，变成 **28 核串行执行**；
-    - `cas_mix`（含 `tl.dot`）：`3.2.2` 在 `SyncSolverIRTranslator.cpp:436` 崩溃；`3.6.0.post2` 下 `mix_aiv` 持锁而 `mix_aic` 在循环内读未初始化 `cbuf` `%2[%c0]`（对应 **`AscendNPU-IR` Issue #1010**）；
-    - `xchg_lock` (`3.6.0.post2`)：`hivm.hir.load` 被重排到 `sync_block_lock {unordered}` 之前且锁入 `scf.while/if`，**互斥语义损坏**；
-    - `add_masked` (`3.6.0.post2`)：触发 `needsReturnValueLock` 把有序 `sync_block_lock` 直接插进 `scf.while`（**铁定死锁 IR**）且 `bishengir-compile` 以 `LLVM ERROR: srcMemRefType is NULL` 崩溃；
-    - `--pure-simt` (`3.6.0.post2`)：虽发出 `llvm.hivm.atom.{CAS,EXCH,ADD}.G.s32`，但 `tl.dot` 退化为标量 `llvm.intr.fmuladd`，丢失 Cube 算力。
-- **上游社区锚点**：`Ascend/AscendNPU-IR` Issue #1010、MR #5280（`mixed-if` 标量传递）、MR #5297（无写者 root 兜底）；`Ascend/triton-ascend` PR #1865（`SSBuffer` 迁移）；`cann/asc-devkit` PR #3041（`scalar_atomic.h`）。
-- **改造建议**：
-  1. 在 `dav-3510` 的 SIMD / CV-Mix 管线下，将标量 `tl.atomic_add`（带返回旧值）/ `atomic_cas` / `atomic_xchg` 直接下沉为 **A5 `PIPE_S` 硬件原子（配 `dcci + DSB`）**，绕开 `sync_block_lock`；
-  2. 在 `hivm-split-mix-kernel` 中，对 `scf.while` / `scf.if` 内由 Leader AIV0 产生的控制标量（如动态 `task_id`、是否继续循环信号），自动分配 **`__ssbuf__` Ring 槽位 + Mode 4 `PIPE_S` 核间同步**广播给同核组 AIC 与 AIV1（复用 `TPush.hpp` `pushVec2CtrlFiFo` 机制）；
-  3. 修复 `CrossCoreGSS` / `DelayedCrossCoreGSS` 的 `CUBE_OR_VECTOR` 断言、`xchg` load 越界及 `add_masked` 循环内锁插入。
-- **边界声明**：Attention（`BlockMask` 静态已知负载）主线仍选 **设备端双 Die 确定性规划（M2.2）**；M3.3 的真正价值是打通 **MoE 动态路由、多专家负载均衡、核内早停与异构降频自愈** 的 A5 原生基础设施。
+- **目标模块**：`Ascend/triton-ascend`（`LoadStoreConverter.cpp` / `AtomicRMWConverter` / `AtomicCASConverter` / `SSBuffer`）+ `Ascend/AscendNPU-IR`（`hivm-split-mix-kernel` / `SyncSolver`）
+- **逐行 `.ttadapter` 铁证（为什么 Stage 0 Vector 28 核 `256` 任务会重 27、漏 27？）**：
+  在 [`claim_tasks.ttadapter`（第 11–16 行）](../../a5_lb_experiments/results/run-20261125T150452Z-UZvrS9/triton-cache/w-Rb66jIcL-hql24-e53NdT1lhHfBlwTuDNu8HCD0aU/claim_tasks.ttadapter#L11-L16) 中，`triton-ascend 3.2.2` 对 `tl.atomic_add(Cursor, 1)` 生成的 IR 如下：
+
+```mlir
+%alloc = memref.alloc() : memref<1xi32>
+memref.copy %reinterpret_cast, %alloc : memref<1xi32, strided<[1]>> to memref<1xi32>   // ① 先非原子拷贝 GM 旧值
+%2 = bufferization.to_tensor %alloc restrict writable : memref<1xi32>
+hivm.hir.store ins(%1 : tensor<1xi32>) outs(%reinterpret_cast : ...) atomic = <add>   // ② 再执行无返回的原子加
+%extracted = tensor.extract %2[%c0] : tensor<1xi32>                                   // ③ 返回的是①的陈旧拷贝！
+```
+
+  叠加 **Gate 0 双版本（`3.2.2` vs `3.6.0.post2`）5 探针完整对比**（详情见 [`GATE0_A5_ATOMICS_AND_CV_SYNC_FINDINGS.md`](./GATE0_A5_ATOMICS_AND_CV_SYNC_FINDINGS.md#L41-L50)）：
+  - `cas_vec` / `cas_simt`：两版本全被回退为 `memref.copy + linalg.generic`，并用有序 `hivm.hir.sync_block_lock` 包住整个 `scf.while` → **28 核完全串行排队**；
+  - `cas_mix`：`3.2.2` `SyncSolverIRTranslator.cpp:436` 崩溃；`3.6.0.post2` 下 `mix_aic` 在循环内读未初始化 `cbuf` `%2[%c0]`，与 `mix_aiv` 失步（精确命中 **`AscendNPU-IR` Issue #1010**）；
+  - `xchg_lock` (`3.6.0.post2`)：`hivm.hir.load` 排到 `sync_block_lock {unordered}` 之前且锁入 `scf.while/if`，互斥语义失效；
+  - `add_masked` (`3.6.0.post2`)：触发 `needsReturnValueLock` 把有序锁直接插进 `scf.while`（死锁 IR）且 `bishengir-compile` 报 `srcMemRefType is NULL` 崩溃；
+  - `--pure-simt` (`3.6.0.post2`)：发出 `llvm.hivm.atom.*.G.s32` 但将 `tl.dot` 降级为标量 `fmuladd`。
+
+- **Before → After 编译器改造蓝图**：
+  - **改造 A（`triton-ascend` `AtomicRMW/CASConverter` on `dav-3510`）**：
+    - 当目标为 `3510` 且为标量/1-element 原子返回旧值场景时，直接下沉为 **A5 `PIPE_S` 硬件标量原子（`asc_atomic_add/cas/exch` + `dcci` + `DSB_ALL`）**（对照 `cann/asc-devkit` PR #3041），彻底不再拆成“先 `memref.copy` 再 `hivm.hir.store atomic`”或插入 `hivm.hir.sync_block_lock`。
+  - **改造 B（`AscendNPU-IR` `hivm-split-mix-kernel` 核组控制广播，对齐 PR #1865 & MR #5280/5297）**：
+    - Before（现状）：`SplitMixKernel` 删除 Vector 写者后留下一块无写者 `cbuf` 给 `mix_aic` 读取（Issue #1010）；
+    - After（目标）：识别 `scf.while` / `scf.if` 内由单 Leader `AIV0` 产出的标量控制值（`tid`、`keep_going`），自动分配 **`__ssbuf__`（3 KiB）Ring 槽位** 并插入 **Mode 4 `PIPE_S` 核间到达/等待（`asc_sync_intra_arrive/wait`）** 广播给同核组 `AIC` 与 `AIV1`（与 CANN `TPush.hpp:331` 同构），**零 GM 往返、零 `PIPE_M/V` 阻塞**。
+  - **改造 C（`CrossCoreGSS` 校验）**：严禁向 `scf.while` 内部插入有序 `sync_block_lock`（编译期直接报错或走硬件原子路径）。
 
 ---
 
-### RFC-M3.4：`triton-ascend` 序列长度感知 Autotune Key 规范与小块多缓冲气泡抑制
+### RFC-M3.4：Shape-Aware 模板配置生成、编译旋钮契约与「双 Die 网格亲和原语」
 
-- **目标模块**：`triton-ascend` Autotune / Heuristic 与自动多缓冲策略
-- **实机量化损失与仓库证据**：
-  - **跨长度 Key 错配惨案**（[`m13_swa_r2_report.md`](./m13_swa_r2_report.md#L52)）：`swa_m11`（源自 `mojo_opset` 原生 `swa.py`）的 `_swa_bwd_dq_kernel` autotune `key=["HEAD_DIM"]`。在组合测试中，先运行的 `L1024_W170`（12Q/4KV）选中 `BLOCK_N=64`，随后长序列 `L4096_W1024`（16Q/8KV，同 `HEAD_DIM=128`）直接误用缓存结果，导致 `dq` 从 **`171.4–185.7 µs` 退化到 `215.5–220.9 µs`（+20% 性能损失）**；按序列分桶加键的 `swa_m13_s1` 则稳定命中 `128×128` 跑出 `175.0–185.8 µs`。
-  - **小块强开全多缓冲负优化**（[`bench_b64_dkdv.py`](../bench_b64_dkdv.py) & [`COMPILER_LB_MASTER_PLAN.md`](./COMPILER_LB_MASTER_PLAN.md#L16-L19)）：短序列 `b64_dkdv_probe` 实测：`128×64`（`multibuffer=True, no-l0c, intra=1`）在核不够分的短序列（`L512` `-29.2%`、`L1024` `-4.0%`）最优；而 `64×64` 强开全多缓冲（`L0C="no-limit" + inter_cache_num=2 + intra_cache_num=3`）虽不爆 UB，却因小块核内/跨核同步气泡爆炸，实测比适度配置慢 **`35%–50%`**。
+- **目标模块**：`torch_npu._inductor` 配置生成器 + `triton-ascend` Autotune / Launch Mapping
+- **源码与实机证据**：
+  1. **Shape-Blind 配置生成器与固定 Autotune 盲区**：
+     - 捕获到的 [`source_flex_attention_config_generator.py:70`](../../torch_npu_post11/results/ub-retest/source_flex_attention_config_generator.py#L70) docstring 明写着：`"""Generate block tiling candidates without shape or dtype dependencies."""`；
+     - [`source_flexattention_template.py:12-49`](../../torch_npu_post11/results/source_flexattention_template.py#L12-L49) 硬编码 `_FWD_COMPILE_OPTIONS` 开启 `"set_workspace_multibuffer": 4, "multibuffer": True, "intra_cache_num": 3, "inter_cache_num": 2`，一旦与任意 `score_mod`/`mask_mod` 叠加立即撑爆 UB；而反向仍残留每块 `tl.atomic_add`（L1304–1522）；
+     - [`m13_swa_r2_report.md` §3.2](m13_swa_r2_report.md#L52) 实测：`swa_m11` 因 `key=["HEAD_DIM"]` 缺少序列长度分桶，在 `L1024_W170` 缓存 `BLOCK_N=64` 后直接毒化 `L4096_W1024` 令 `dq` 慢 **`+20%`**（`171–185 → 215.5–220.9 µs`）；
+     - [`bench_b64_dkdv.py`](../bench_b64_dkdv.py) 实测：`64×64` 小块强开全多缓冲（`L0C="no-limit" + inter=2, intra=3`）因同步气泡暴涨比基准慢 **`35%–50%`**；而 `NK_128 × H_kv <= 32` 时 **`128×64`（`multibuffer=True, no-l0c, intra=1`）** 在 `L=512` 快 `29.2%`、`L=1024` 快 `4.0%`。
 - **改造建议**：
-  1. 在 `triton-ascend` / `torch_npu._inductor` 模板自动生成中，将 `SEQ_BUCKET`（或粗粒度计算量档位 `num_blocks_per_core`）列为标准默认 Autotune Key 检查项；
-  2. 在 BiShengIR 自动多缓冲启发式（`AutoMultiBuffer` / `TileMix`）中引入 **单 Tile MAC 计算量下限保护**：当 `M * N` 较小（如 `64×64`）或迭代深度较浅时，禁止自动提升 `inter_cache_num>=2` 与 `set_workspace_multibuffer` 导致同步气泡淹没计算。
+  1. **引入 `SEQ_BUCKET` 与 `NK_128 * H_kv` 占用度分档**进模板/编译器默认 Heuristic；
+  2. **小 Tile 多缓冲保护门禁**：在 BiShengIR 自动多缓冲策略中按单 Tile 计算量（`M*N`）与迭代深度设下限阈值，小块禁止自动提升 `inter_cache_num >= 2` 与 `set_workspace_multibuffer`；
+  3. **将「双 Die（`0–13` / `14–27`）Group-Affinity Grid Swizzle」下沉为编译器/运行时标准Launch 选项**（如 `group_affinity="dual_die"`），由编译器/NPU Runtime 自动按 `kv_head` / `group` 映射到左右半区，不再强迫每个手写算子写一套蛇形映射公式。
 
 ---
 
-### RFC-M3.5：BiShengIR `hivm-bind-sub-block` 动态偏移指针与 `scf.if` 尾写回 `sync_block` 修复
+### RFC-M3.5：BiShengIR `hivm-bind-sub-block` Bubble-Up 修复与 `scf.if` 尾写回 `sync_block`/CSE 竞态消除
 
-- **目标模块**：BiShengIR `hivm-bind-sub-block` Pass 与 CV 分离同步/CSE Pass
-- **实机量化损失与仓库证据**：
-  - **Defect A — 动态偏移 `tl.make_block_ptr` 引发 sub-block 切分回退（482.5 KiB 溢爆）**（`design_m12_m13.md` & `2fc67c6` 排查记录）：对 `(384, 128)` 静态表仅带运行时列/行偏移时使用 `tl.make_block_ptr(..., boundary_check=(0,1))`，`hivm-bind-sub-block` 无法切分直接 revert，导致 `288–482.5 KiB` UB 溢出；改写为直接 2D 指针算术 `tl.load(ptr + (r0 + arange[:, None]) * BN + arange[None, :])` 后 UB 立刻回落且全卡编译通过。
-  - **Defect B — `scf.if` 尾写回 `sync_block_set` 错位 + CSE 原地 bufferization 竞态**（`2fc67c6` 提交实锤）：在 `_swa_m12_causal_dkdv_kernel` 末尾用运行时 `if out_mode == 1:` 切换写 `partial_dv` vs `dv` 时，BiShengIR 在 `scf.if` 前发射 `sync_block_set`，配合 CSE 将循环累加 `addf` 原地 bufferize 到同一 `%alloc` 槽位，导致 Split-Q 下 `dv` 非确定性竞态（`repeat_equal: false`）；改为编译期 `tl.constexpr` 直线写回或统一目标内存才彻底消除。*(另注：`swa_m13_sink.py` 双通道融合 `dkdv` 分配 `sync_block flag = 1..12` 时，Channel A `dk` 在 `flag=8` 处出现 ~5% 压力测试偶发 NaN，单通道不复现，同样建议纳入 CV 同步 flag > 7 硬件/编译器校验回归。)*
+- **目标模块**：BiShengIR `hivm-bind-sub-block`、`CVSeparation` 同步插入 Pass 与 `CSE/Bufferize`
+- **实机与诊断 IR 证据**：
+  1. **`hivm-bind-sub-block` 频繁 `revert` 导致 UB 隐式翻倍**：
+     - 现象 1：[`f128_window_maskout_off.log:497`](../../torch_npu_post11/results/ub-retest/diagnostics/f128_window_maskout_off.log#L497) 全 10 个候选均触发 `[hivm-bind-sub-block] revert triton_flex_attention_mix_aiv: bubble-up or verification failed`，直接放任单 AIV 扛全量 2D UB 缓冲导致 `358 KiB` 溢爆；
+     - 现象 2（M1.2/M1.3，`2fc67c6`）：对 `(384, 128)` 静态表仅使用运行时偏移 `tl.make_block_ptr(..., boundary_check=(0,1))` 时，同样触发 `hivm-bind-sub-block revert`（`482.5 KiB` UB 溢爆），改成直接 2D 指针算术立即恢复。
+  2. **`scf.if` 尾写回 `sync_block_set` 错位 + CSE 原地 bufferization 数值竞态**：
+     - 在 `_swa_m12_causal_dkdv_kernel` 循环后用运行时 `if out_mode == 1:` 切换写 `partial_dv` vs `dv` 时，BiShengIR 在 `scf.if` 之前插入 `sync_block_set`，配合 CSE 将累加结果原地 bufferize 进同一 `%alloc` 槽位，导致 Split-Q `dv` 非确定性损坏（改为 `tl.constexpr` 直线写回或 `tl.where` 无分支指针后彻底消失）。
+     - 另注：双通道融合 `_swa_m13_dkdv_kernel` 分配到 `sync_block flag = 1..12` 时，Channel A `dk` 在 `flag=8` 出现 ~5% 压力测试偶发 NaN，单通道不复现（[`m13_swa_r2_report.md` §二](m13_swa_r2_report.md#L28)）。
 - **改造建议**：
-  1. 扩展 `hivm-bind-sub-block` 对 runtime-offset 2D `tt.make_tensor_ptr` 的边界切分支持，不再整核 revert；
-  2. 在 CV 分离同步插入与 CSE bufferization Pass 中，严格校验跨 `scf.if` 分支的 `sync_block_set/wait` 支配边界及原地别名安全，并增加双通道 `flag >= 8` 压力回归用例。
+  1. 完善 `hivm-bind-sub-block` 对 runtime-offset 2D `make_tensor_ptr` 及复杂 broadcast 树的 bubble-up 切分规则；在无法切分时发出明确诊断并允许降维调度而不是静默翻倍爆 UB；
+  2. 在 CV 分离同步插入与 CSE bufferization 中校验跨 `scf.if` 控制流的 `sync_block_set/wait` 支配域与别名独立性，并将 `flag >= 8` 双通道融合内核纳入持续回归测试。
 
 ---
 
-## 三、P2 编译器改进优先级与协同评估矩阵
+## 四、给底座编译器团队的 Day-1 复现与验证矩阵
 
-| RFC | 所属层次 | 受益范围（超越 Attention） | 根治当前阻塞程度 | 建议推进顺位 |
-| :--- | :--- | :--- | :---: | :---: |
-| **M3.1**（跨循环 Fixpipe/CV 衔接） | BiShengIR HIVM | 极广（所有分段 GEMM / Prefix+Window / MoE） | 高（直接消除 `+28%~59%` 断流与 Bwd UB 翻倍） | **第 1 顺位** |
-| **M3.2**（2D 广播 Strip-Mining） | TritonToLinalg / BiShengIR | 广（所有动态 `score_mod` / `mask_in` / 融合算子） | 极高（消除 `312–512 KiB` 编译失败） | **第 1 顺位** |
-| **M3.5**（`bind-sub-block` & `scf.if sync`） | BiShengIR HIVM | 广（所有静态表寻址与条件写回混合核） | 极高（消除静默数值竞态与 `482 KiB` 溢爆） | **第 2 顺位** |
-| **M3.3**（A5 `PIPE_S` 原子 + `SSBuffer` 广播） | Triton-Ascend + AscendNPU-IR | **战略级（解锁 MoE / 动态队列 / 非规则算子）** | Attention 不依赖（M2.2 替代），通用生态必需 | **第 2 顺位（已合社区方向）** |
-| **M3.4**（Autotune Key & 小块保护） | Triton-Ascend Runtime/Heuristic | 广（全算子变长调度） | 中高（防 `+20%` 与 `-35%~50%` 负优化） | **第 3 顺位** |
+下表把 **5 项 RFC 全部锚定到本仓已有脚本/日志与可机读验收不变量**，底座团队拿到即可在第 1 天复现并写进 CI 回归：
+
+| RFC 编号 | 本仓直接复现入口 / 诊断产物 | 关键失败标志（Before） | 改造后 Pass/实机验收标准（After） |
+| :--- | :--- | :--- | :--- |
+| **M3.1** | [`b128_text_image_maskout_off.log`](../../torch_npu_post11/results/ub-retest/diagnostics/b128_text_image_maskout_off.log#L48753)<br>+ [`swa_m13_sink.py`](../swa_m13_sink.py)（对比 R1 多段 vs R2 单段） | `cc overflow: 3145728 > 2097152 bits`（`384 KiB`）；多段循环 Fwd 慢 `+28%~+59%` | 2 段顺序循环（`full + partial`）共享 Fixpipe UB/L0C 槽位，`cc <= 256 KiB, ub <= 248 KiB`，Fwd MFU 与单循环差 `< 3%` |
+| **M3.2** | [`f128_window_maskout_off.log`](../../torch_npu_post11/results/ub-retest/diagnostics/f128_window_maskout_off.log#L656-L680)<br>+ [`old_failures.json`](../../torch_npu_post11/results/ub-retest/old_failures.json) | `vcast i32->i64 (128 KiB)` + `vbrc c2147483647 (64 KiB)` + `ub overflow 358–512.5 KiB` | `128×128` 2D 广播比较无全张量 `i64` 拓宽，mask 子图峰值 UB `<= 32 KiB`，`mask_out_off` 编译通过 |
+| **M3.3** | [`probe_gate0_atomics.py`](../../a5_lb_experiments/probe_gate0_atomics.py)（`--phase ir --compile-only` + `--phase run`）<br>+ [`claim_tasks.ttadapter`](../../a5_lb_experiments/results/run-20261125T150452Z-UZvrS9/triton-cache/w-Rb66jIcL-hql24-e53NdT1lhHfBlwTuDNu8HCD0aU/claim_tasks.ttadapter) | `.ttadapter` 含 `memref.copy` 或 `sync_block_lock`；`cas_mix` 读未初始化 `cbuf`；28 核 `claims != Counter(range(256))` | 零 `sync_block_lock`，下沉 `PIPE_S` 硬件原子 + `SSBuffer` Mode 4 广播；`cas_vec/cas_mix/xchg_lock/add_masked` 28 核 500 轮 0 重 0 漏 `dot_exact=True` |
+| **M3.4** | [`bench_b64_dkdv.py`](../bench_b64_dkdv.py) + `bench_m13.py` 跨长度串行回放 | `64×64` 全多缓冲慢 `35%–50%`；`key=["HEAD_DIM"]` 错用缓存令 4K `dq` 慢 `+20%` | 默认带长度/占用分档 Heuristic；小块禁用 workspace/L0C 跨核多缓冲；支持 `dual_die` group affinity swizzle |
+| **M3.5** | [`f128_window_maskout_off.log:497`](../../torch_npu_post11/results/ub-retest/diagnostics/f128_window_maskout_off.log#L497) + `swa_m12_causal.py`（`out_mode` 分支变体） | `[hivm-bind-sub-block] revert`；`scf.if` 尾写回 `repeat_equal=False`；双通道 `flag=8` NaN | `make_block_ptr` 动态偏移无 revert；`scf.if` 尾写回与 `flag >= 8` 融合内核连续 20 轮 0 误差、100% 逐位确定 |
