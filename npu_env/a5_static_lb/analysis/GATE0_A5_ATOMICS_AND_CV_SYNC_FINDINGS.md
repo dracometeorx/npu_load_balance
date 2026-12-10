@@ -49,12 +49,33 @@
 | **`cas_simt`** (`compile_mode="unstructured_in_simt"`) | 与 `cas_vec` 完全等价（外层锁串行） | 规范化为 `simd_simt_template`，与 `cas_vec` 完全等价（外层锁串行） | 同 `cas_vec` |
 | **额外：`compile_mode="simt_only"`**（`3.6.0.post2`） | — | 绕过 `.ttadapter` 走 `bishengir-compile --pure-simt`，4 个探针全部编译成功，发射硬件无锁 **`llvm.hivm.atom.{CAS,EXCH,ADD}.G.s32`**（零 `sync_block_lock`），但跑在 1024 线程纯 Vector `vf_simt` 上且 **`tl.dot` 降级为标量 `llvm.intr.fmuladd`** | **不适用于 Cube Attention** |
 
-### 2.3 实机验证状态（Pending 项）
-- Gate 0 期间 `ascend-950pr` 上无健康且无进程的空卡（NPU 0/1/3 被他人进程持续占用，NPU 2/4/5/6 为 `Alarm` 或满载），严格遵守 `AGENTS.md` 未触碰任何占用/异常卡。
-- **待空闲卡时可补跑的安全实机确认（仅验证，不改变 NO-GO 结论）**：
-  1. `venvs/triton-3.6.0.post2` 在 CANN `9.1.0` 上的最小 NPU 冒烟测试（`torch.zeros(4, device='npu')` + vector add）；
-  2. `probe_gate0_atomics.py --phase run --probes cas_vec cas_simt`（确认 28 核串行现象）。
-- **严禁上 28 核实机的探针**：`cas_mix`（3.2.2/3.6.0）、`add_masked`（3.6.0）、`xchg_lock`（3.6.0）。
+### 2.3 实机验证结果（`ascend-950pr` 空闲 `Alarm` 卡功能验证已完成；待隔离区健康卡一致性复验）
+
+在 `ascend-950pr` 上对 0 进程、0% 利用率的空闲 `Alarm` 卡（NPU 6 / NPU 4，已永久排除 NPU 5 且未触碰任何占用卡）运行批量脚本 `npu_env/a5_lb_experiments/run_gate0_batch.py --allow-alarm`，全链路零报错跑通并归档于 `npu_env/a5_static_lb/analysis/gate0_alarm_950pr_summary.json`：
+
+| 环境 | 探针 | 物理卡（健康度） | 实机状态 | 活跃核数 / `lengths[0]` | `dup / miss` | 总自旋数 `spins` | `final_cursor` | 实机结论 |
+| :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :--- |
+| **`triton-ascend 3.2.2`**<br>(`triton 3.2.0`, `torch 2.7.1+cpu`, `torch_npu 2.7.1.post8`, CANN `9.1.0`) | `smoke` | NPU 6 (`Alarm`) | `passed` (`exact=True`) | — | — | — | — | 基线环境正常 |
+| | `cas_vec` | NPU 6 (`Alarm`) | `passed` | **`1 / 28`** (`lengths[0]=256`) | `0 / 0` | `0` | `256` | **实机证实 28 核完全串行**（0 号核包揽全部 256 任务，其余 27 核为 0） |
+| | `cas_simt` | NPU 6 (`Alarm`) | `passed` | **`1 / 28`** (`lengths[0]=256`) | `0 / 0` | `0` | `256` | 与 `cas_vec` 一致，28 核完全串行 |
+| **`triton-ascend 3.6.0.post2`**<br>(`triton 3.6.0`, `torch 2.10.0+cpu`, `torch_npu 2.10.0.post7`, CANN `9.1.0`) | `smoke` | NPU 6 (`Alarm`) | **`passed`** (`exact=True`) | — | — | — | — | **实机证实 `3.6.0.post2` 兼容固定 CANN `9.1.0` 运行时** |
+| | `cas_vec` | NPU 6 (`Alarm`) | `passed` | **`1 / 28`** (`lengths[0]=256`) | `0 / 0` | `0` | `256` | **实机证实 3.6.0.post2 下仍 28 核完全串行** |
+| | `cas_simt` | NPU 6 (`Alarm`) | `passed` | **`1 / 28`** (`lengths[0]=256`) | `0 / 0` | `0` | `256` | 仍 28 核完全串行 |
+| | `cas_simt_only` (`simt_only`) | NPU 4 (`Alarm`) | **`incorrect`** | **`0 / 28`** (`lengths=[0]*28`) | `0 / 256` | **`1852`** (`66–68/核`) | **`256`** | 硬件无锁 CAS 确实把 `Cursor` 并发推到 256 且产生真实竞争，但 `--pure-simt` 将标量程序复制到 1024 线程并发执行，空手线程将 `Lengths[pid]` 覆盖为 0（且无法使用 Cube） |
+
+- **严禁上 28 核实机的黑名单探针**（批量脚本已硬隔离，不会运行）：`cas_mix`（3.2.2/3.6.0）、`add_masked`（3.6.0）、`xchg_lock`（3.6.0）。
+- **隔离区健康卡（`Health=OK`）一键复验与一致性比对命令**：
+  ```bash
+  # 1) 在隔离区健康卡上运行（默认仅选 Health=OK、0 进程空闲卡；若装有 3.6.0.post2 venv 可通过 --pythons 一并传入）
+  python3 npu_env/a5_lb_experiments/run_gate0_batch.py \
+      --pythons python3 \
+      --out-dir results/gate0_healthy
+
+  # 2) 与 ascend-950pr Alarm 卡基线一键比对功能一致性
+  python3 npu_env/a5_lb_experiments/run_gate0_batch.py \
+      --compare npu_env/a5_static_lb/analysis/gate0_alarm_950pr_summary.json \
+                results/gate0_healthy/gate0_batch_summary.json
+  ```
 
 ---
 

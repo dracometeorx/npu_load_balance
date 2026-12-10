@@ -29,7 +29,7 @@ CORES = 28
 MAX_SPINS = tl.constexpr(1024)
 MAX_TOTAL_SPINS = tl.constexpr(65536)
 
-ALL_PROBES = ["cas_vec", "cas_mix", "xchg_lock", "add_masked", "cas_simt"]
+ALL_PROBES = ["smoke", "cas_vec", "cas_mix", "xchg_lock", "add_masked", "cas_simt", "cas_simt_only"]
 
 IR_PATTERNS = {
     "memref.copy": re.compile(r"\bmemref\.copy\b"),
@@ -48,6 +48,14 @@ IR_PATTERNS = {
     "scf.while": re.compile(r"\bscf\.while\b"),
     "scf.if": re.compile(r"\bscf\.if\b"),
 }
+
+
+@triton.jit
+def kernel_smoke_add(X, Y, Out, N: tl.constexpr):
+    offs = tl.arange(0, N)
+    x = tl.load(X + offs)
+    y = tl.load(Y + offs)
+    tl.store(Out + offs, x + y)
 
 
 @triton.jit
@@ -191,7 +199,18 @@ def metadata_dict(kernel):
 
 def launch_probe(probe_name, grid_size, n, debug=False):
     extra = {"debug": True} if debug else {}
-    if probe_name in ("cas_vec", "cas_simt"):
+    if probe_name == "smoke":
+        smoke_n = 64
+        x_cpu = torch.arange(smoke_n, dtype=torch.float32)
+        y_cpu = torch.arange(smoke_n, dtype=torch.float32) * 2.0 + 1.0
+        x = x_cpu.to(DEVICE)
+        y = y_cpu.to(DEVICE)
+        out = tensor((smoke_n,), torch.float32).zero_()
+        kernel = kernel_smoke_add[(1,)](x, y, out, smoke_n, **extra)
+        torch.npu.synchronize()
+        return kernel, dict(out=out, expected=x_cpu + y_cpu)
+
+    if probe_name in ("cas_vec", "cas_simt", "cas_simt_only"):
         cursor = tensor((1,)).zero_()
         ledger = tensor((grid_size, n)).fill_(-1)
         lengths = tensor((grid_size,)).fill_(-1)
@@ -199,6 +218,8 @@ def launch_probe(probe_name, grid_size, n, debug=False):
         kwargs = dict(extra)
         if probe_name == "cas_simt":
             kwargs["compile_mode"] = "unstructured_in_simt"
+        elif probe_name == "cas_simt_only":
+            kwargs["compile_mode"] = "simt_only"
         kernel = kernel_cas_vec[(grid_size,)](cursor, ledger, lengths, spins, n, **kwargs)
         torch.npu.synchronize()
         return kernel, dict(cursor=cursor, ledger=ledger, lengths=lengths, spins=spins)
@@ -326,13 +347,20 @@ def compile_only_probe(probe_name, n, probe_cache: Path, probe_dump: Path):
     target = GPUTarget("npu", "Ascend950PR_9579", 0)
     backend = AscendBackend(target)
 
-    if probe_name in ("cas_vec", "cas_simt"):
+    if probe_name == "smoke":
+        fn = kernel_smoke_add
+        sig = {"X": "*fp32", "Y": "*fp32", "Out": "*fp32", "N": "constexpr"}
+        consts = {"N": 64}
+        opts = {"debug": True}
+    elif probe_name in ("cas_vec", "cas_simt", "cas_simt_only"):
         fn = kernel_cas_vec
         sig = {"Cursor": "*i32", "Ledger": "*i32", "Lengths": "*i32", "Spins": "*i32", "N": "constexpr"}
         consts = {"N": n}
         opts = {"debug": True}
         if probe_name == "cas_simt":
             opts["compile_mode"] = "unstructured_in_simt"
+        elif probe_name == "cas_simt_only":
+            opts["compile_mode"] = "simt_only"
     elif probe_name == "cas_mix":
         fn = kernel_cas_mix
         sig = {
@@ -504,7 +532,7 @@ def run_ir_phase(probes, cache_root: Path, compile_only: bool = False):
     return results
 
 
-def run_28core_phase(probes, cache_root: Path):
+def run_28core_phase(probes, cache_root: Path, grid_size: int = CORES):
     if not probes:
         raise ValueError("--phase run requires explicit --probes")
     run_id = time.strftime("%Y%m%d_%H%M%S")
@@ -514,13 +542,23 @@ def run_28core_phase(probes, cache_root: Path):
         probe_cache = cache_root / f"run_{probe}_{run_id}"
         probe_cache.mkdir(parents=True, exist_ok=True)
         os.environ["TRITON_CACHE_DIR"] = str(probe_cache)
-        rec = dict(probe=probe, cache_dir=str(probe_cache), grid=CORES, n=n)
+        rec = dict(probe=probe, cache_dir=str(probe_cache), grid=grid_size, n=n)
         try:
             t0 = time.perf_counter()
-            kernel, bufs = launch_probe(probe, grid_size=CORES, n=n)
+            kernel, bufs = launch_probe(probe, grid_size=grid_size, n=n)
             elapsed_ms = (time.perf_counter() - t0) * 1000.0
             rec["elapsed_ms"] = round(elapsed_ms, 3)
             rec["kernel"] = metadata_dict(kernel)
+
+            if probe == "smoke":
+                out_cpu = bufs["out"].cpu()
+                expected = bufs["expected"]
+                exact = bool(torch.equal(out_cpu, expected))
+                rec["exact"] = exact
+                rec["max_abs_err"] = float((out_cpu - expected).abs().max().item())
+                rec["status"] = "passed" if exact else "incorrect"
+                results[probe] = rec
+                continue
 
             rows = bufs["ledger"].cpu().tolist()
             used = bufs["lengths"].cpu().tolist()
@@ -533,9 +571,11 @@ def run_28core_phase(probes, cache_root: Path):
             out_of_range = [t for t in claimed_list if t < 0 or t >= n]
             missing = [t for t in range(n) if claims[t] == 0]
             final_cursor = int(bufs["cursor"].cpu().item())
-            expected_cursor = (n + CORES) if probe == "add_masked" else n
+            expected_cursor = (n + grid_size) if probe == "add_masked" else n
 
             rec["lengths"] = used
+            rec["active_cores"] = sum(1 for s in used if s > 0)
+            rec["max_core_tasks"] = max(used) if used else 0
             rec["total_claimed_entries"] = sum(max(0, s) for s in used)
             rec["unique_valid_tasks"] = sum(1 for t in range(n) if claims[t] >= 1)
             rec["duplicate_task_count"] = len(duplicates)
@@ -602,6 +642,7 @@ def main():
         default=Path(__file__).resolve().parent / "cache_gate0",
     )
     parser.add_argument("--output", type=Path, default=None)
+    parser.add_argument("--grid", type=int, default=CORES, help="Number of cores for --phase run (default: 28)")
     parser.add_argument(
         "--compile-only",
         action="store_true",
@@ -622,11 +663,11 @@ def main():
                 for k in ("MAX_JOBS", "TORCHINDUCTOR_COMPILE_THREADS")
             )
         ):
-            parser.error("launch through npu_env/run_npu.py --device auto")
+            parser.error("launch through npu_env/run_npu.py --device auto or run_gate0_batch.py")
         target = triton.runtime.driver.active.get_current_target()
         arch = str(getattr(target, "arch", target))
-        if arch != "Ascend950PR_9579":
-            raise RuntimeError(f"Unexpected target {target}")
+        if not arch.startswith("Ascend950"):
+            raise RuntimeError(f"Unexpected non-A5 target {target} (expected Ascend950*)")
         physical_card = int(card)
     else:
         arch = "Ascend950PR_9579"
@@ -650,7 +691,7 @@ def main():
     if args.phase == "ir":
         record["probes"] = run_ir_phase(probes, args.cache_root, compile_only=args.compile_only)
     else:
-        record["probes"] = run_28core_phase(probes, args.cache_root)
+        record["probes"] = run_28core_phase(probes, args.cache_root, grid_size=args.grid)
 
     record["end_ns"] = time.time_ns()
     payload = json.dumps(record, indent=2) + "\n"
