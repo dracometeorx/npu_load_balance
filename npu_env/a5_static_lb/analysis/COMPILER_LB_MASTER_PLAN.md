@@ -23,7 +23,7 @@
 
 ## 二、Gate 0（前置必过门禁）：动态任务窃取（Dynamic Work-Stealing）终审实机穿刺
 
-> **当前状态（2026-12-10 已终审裁决 → 触发场景 A）**：`triton-ascend 3.2.2` 与 `3.6.0.post2` 双版本 CPU-only IR 穿刺及 A5（`dav-3510`）硬件/AscendNPU-IR 核查已完成——**现状下动态任务窃取为明确 `NO-GO`**（非硬件不可修，A5 已有 `SSBuffer` + Mode 4 `PIPE_S` + 标量硬件原子，但 `triton-ascend` / `AscendNPU-IR` 尚未接通），**主线正式锁定 Phase 1（M2.1–M2.4）**；安全探针的实机验证（`3.6.0.post2` 冒烟 + `cas_vec` 串行确认）待空闲 A5 卡补齐。完整跨 Agent 同步证据见 **[`GATE0_A5_ATOMICS_AND_CV_SYNC_FINDINGS.md`](./GATE0_A5_ATOMICS_AND_CV_SYNC_FINDINGS.md)**。
+> **当前状态（2026-12-12 已全链路闭环 → 触发场景 A）**：`triton-ascend 3.2.2` 与 `3.6.0.post2` 双版本 IR 穿刺、A5（`dav-3510`）硬件/AscendNPU-IR 核查、以及 `ascend-950pr` 与隔离区健康 A5 卡（`Health=OK`）实机交叉复验已全部完成且结果一致——**现状下动态任务窃取为明确 `NO-GO`**（非硬件不可修，A5 已有 `SSBuffer` + Mode 4 `PIPE_S` + 标量硬件原子，但 `triton-ascend` / `AscendNPU-IR` 尚未接通），**主线正式锁定 Phase 1（M2.1–M2.4）**。完整跨 Agent 同步证据见 **[`GATE0_A5_ATOMICS_AND_CV_SYNC_FINDINGS.md`](./GATE0_A5_ATOMICS_AND_CV_SYNC_FINDINGS.md)**。
 >
 > **目标**：在正式锁定编译器架构前，对“类 NVIDIA FA3 / Blackwell CLC 的片内动态原子任务窃取”做**穷尽式实机穿刺**——不仅覆盖 `triton-ascend 3.2.2`，更覆盖兼容 CANN 9.1.0 的最新版本 **`triton-ascend 3.6.0.post2`**（源码审计显示其 `AtomicCASConverter` 已升级为 `hfusion::AtomicCasOp` 且支持 Ascend 950 SIMT `__builtin_indirect_atomic`），给出**无争议的 GO / NO-GO 终审结论**。
 
@@ -145,4 +145,4 @@
     └── [Phase 2: triton-ascend RFC/补丁 (M3.1–M3.5, 并行推进)]
 ```
 
-**当前进度（2026-12-10）**：Gate 0 IR 终审与 A5 硬件核查已完成并触发场景 A（详见证据库 [`GATE0_A5_ATOMICS_AND_CV_SYNC_FINDINGS.md`](./GATE0_A5_ATOMICS_AND_CV_SYNC_FINDINGS.md)）；接下来主线进入 **Phase 1（`torch_npu._inductor` M2.1 → M2.2 → M2.3 → M2.4）**，同时在有空卡时补跑 Gate 0 安全探针冒烟确认，并行整理 **Phase 2（M3.1–M3.5）** 社区 RFC。
+**当前进度（2026-12-12）**：Gate 0 双版本 IR 终审、A5 硬件核查及健康卡实机复验已全链路闭环并触发场景 A（详见证据库 [`GATE0_A5_ATOMICS_AND_CV_SYNC_FINDINGS.md`](./GATE0_A5_ATOMICS_AND_CV_SYNC_FINDINGS.md)）；接下来主线正式进入 **Phase 1（`torch_npu._inductor` M2.1 → M2.2 → M2.3 → M2.4）**，并行整理 **Phase 2（M3.1–M3.5）** 社区 RFC。

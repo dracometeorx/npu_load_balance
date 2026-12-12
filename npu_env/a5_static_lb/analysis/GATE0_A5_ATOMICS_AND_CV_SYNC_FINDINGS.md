@@ -1,7 +1,7 @@
 # Ascend A5 Gate 0 原子锁穿刺与 1 AIC : 2 AIV 核间同步架构核查（跨 Agent 同步文档）
 
 > **文档定位**：跨 Agent / 跨会话权威事实同步基线（Single Source of Truth）。任何接入本项目的 Agent 请先读本文与 [`COMPILER_LB_MASTER_PLAN.md`](./COMPILER_LB_MASTER_PLAN.md)，避免重复踩坑或基于旧架构惯性做出误判。  
-> **最后更新**：2026-12-10  
+> **最后更新**：2026-12-12（隔离区健康卡复验完成，Gate 0 全链路闭环）  
 > **硬件与范围红线**：**仅面向 Ascend A5（`Ascend950PR` / `950DT`，架构版本 `dav-3510` / `__NPU_ARCH__=3510`），严禁引入 Atlas A2/A3（`2201`）假设或兼容负担**；远端 `ascend-950pr` 容器内 **CANN `9.1.0` 保持不动**；5 号卡永久排除（`NPU_PREFLIGHT_RETRY_AFTER='{"5": 9999999999}'`）。
 
 ---
@@ -49,9 +49,10 @@
 | **`cas_simt`** (`compile_mode="unstructured_in_simt"`) | 与 `cas_vec` 完全等价（外层锁串行） | 规范化为 `simd_simt_template`，与 `cas_vec` 完全等价（外层锁串行） | 同 `cas_vec` |
 | **额外：`compile_mode="simt_only"`**（`3.6.0.post2`） | — | 绕过 `.ttadapter` 走 `bishengir-compile --pure-simt`，4 个探针全部编译成功，发射硬件无锁 **`llvm.hivm.atom.{CAS,EXCH,ADD}.G.s32`**（零 `sync_block_lock`），但跑在 1024 线程纯 Vector `vf_simt` 上且 **`tl.dot` 降级为标量 `llvm.intr.fmuladd`** | **不适用于 Cube Attention** |
 
-### 2.3 实机验证结果（`ascend-950pr` 空闲 `Alarm` 卡功能验证已完成；待隔离区健康卡一致性复验）
+### 2.3 实机验证结果（已闭环：`ascend-950pr` 与隔离区健康 A5 卡交叉复验完全一致）
 
-在 `ascend-950pr` 上对 0 进程、0% 利用率的空闲 `Alarm` 卡（NPU 6 / NPU 4，已永久排除 NPU 5 且未触碰任何占用卡）运行批量脚本 `npu_env/a5_lb_experiments/run_gate0_batch.py --allow-alarm`，全链路零报错跑通并归档于 `npu_env/a5_static_lb/analysis/gate0_alarm_950pr_summary.json`：
+1. **`ascend-950pr` 实机基准**：在 0 进程、0% 利用率的空闲 `Alarm` 卡（NPU 6 / NPU 4，已永久排除 NPU 5 且未触碰任何占用卡）上运行 `npu_env/a5_lb_experiments/run_gate0_batch.py --allow-alarm`，全链路零报错跑通并归档于 `npu_env/a5_static_lb/analysis/gate0_alarm_950pr_summary.json`；
+2. **隔离区健康卡复验（2026-12-12 完成）**：用户在隔离区复现 `triton-ascend 3.6.0.post2` 环境并在健康 A5 卡（`Health=OK`）上执行完整批量验证，**确认结果与 `ascend-950pr` 环境完全一致**——至此 Gate 0 双版本 IR 穿刺与真机验证正式闭环，彻底排除 `Alarm` 状态干扰。
 
 | 环境 | 探针 | 物理卡（健康度） | 实机状态 | 活跃核数 / `lengths[0]` | `dup / miss` | 总自旋数 `spins` | `final_cursor` | 实机结论 |
 | :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :--- |
