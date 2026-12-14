@@ -2,6 +2,11 @@
 
 > **最终目标**：将针对 Ascend 950PR (A5) 实机验证有效的 Attention 核间负载均衡与片上流水优化，从手工算子原型沉淀至 **编译器层（`torch_npu._inductor` + `triton-ascend` / BiShengIR）**，实现对 **任意动态 Mask（FlexAttention）** 与结构化 Mask（Causal / SWA ± Sink）的统一、零 D2H、UB 安全、全长度高性能编译生成。  
 > **硬件与环境红线**：`Ascend950PR_9579`（28 Cube / 56 Vector，双 Die L2 `0–13` / `14–27`，`L1=512 KiB / L0C=256 KiB / UB=248 KiB`，健康核频 `1650 MHz`）；**CANN `9.1.0` 保持不变**；单卡顺序执行（每次经 `run_npu.py --device auto` 预检）；`MAX_JOBS=4`、`TORCHINDUCTOR_COMPILE_THREADS=4`。
+>
+> **【2026-12-10 最新排期调整与全 Agent 分工】**
+> 1. **原 P0（Phase 1 `torch_npu._inductor` M2.1–M2.4 源码落地）→ 主动延后**：**任何 Agent 暂不启动 Inductor 大规模代码改造**，待 P1+P2 完成并通过总部领导长期规划评审（锁定目标软件基线与跨团队分工）后再开机执行。
+> 2. **P1（由其他 Agent 承接）→ Gate 0 实机收尾与证据归档**：待 `ascend-950pr` 出现健康且无进程的空卡（严禁 5 号卡），补跑 `venvs/triton-3.6.0.post2` CANN 9.1 冒烟 + **仅安全探针** `probe_gate0_atomics.py --phase run --probes cas_vec cas_simt`（严禁跑 `cas_mix` / `add_masked` / `xchg_lock`），拉回远端 `ir_compile_{322,360}.json` 及 `b64_dkdv_probe` 输出并统一推送远端。
+> 3. **P2（已完成，由主控 Agent 交付）→ 底层编译器洞察与总部提案**：已输出 [`P2_COMPILER_INSIGHTS_AND_RFCS.md`](./P2_COMPILER_INSIGHTS_AND_RFCS.md)（A5 硬件纠偏 + M3.1–M3.5 RFC 包）与 [`HQ_LEADERSHIP_PROPOSAL.md`](./HQ_LEADERSHIP_PROPOSAL.md)（提报总部决策版）。
 
 ---
 
@@ -143,9 +148,16 @@
 ## 六、执行排期与推进顺序
 
 ```text
-[Gate 0: 动态窃取终审穿刺 (P0.1–P0.6)]  ──(给出不可争议 GO/NO-GO 结论)──▶
-    ├── [Phase 1: torch_npu._inductor (M2.1 → M2.2 → M2.3 → M2.4)]  ──▶ [Phase 3: ACL Graph 全矩阵验收]
-    └── [Phase 2: triton-ascend RFC/补丁 (M3.1–M3.5, 并行推进)]
+[Gate 0 IR 终审已完成 (NO-GO 场景 A)]
+    ├── [P1 (其他 Agent): 安全探针实机确认 + 远端 IR/b64 证据归档]
+    └── [P2 (已完成): A5 底层洞察/M3.1–M3.5 RFC + HQ_LEADERSHIP_PROPOSAL.md]
+            │
+            ▼ (总部领导评审拍板：锁定软件基线 + 跨团队分工)
+    ┌── [P0 延后启动 — Phase 1: torch_npu._inductor (M2.1 → M2.2 → M2.3 → M2.4)] ──▶ [Phase 3: ACL Graph 全矩阵验收]
+    └── [Phase 2: triton-ascend / AscendNPU-IR RFC (M3.1–M3.5, 底座团队并行)]
 ```
 
-**当前进度（2026-12-14）**：Gate 0 与 Layer 1–3 底层 IR 穿刺（含健康卡 `NPU 3` 满血 `128×128` 纯 SIMD `PIPE_S` 标量原子 + `SSBuffer` 动态窃取实测）已全链路闭环（详见 [`GATE0_A5_ATOMICS_AND_CV_SYNC_FINDINGS.md`](./GATE0_A5_ATOMICS_AND_CV_SYNC_FINDINGS.md)）；接下来并行推进 **Phase 1（`torch_npu._inductor` 静态快路径 + `mask_out` + 热点列切分对比）** 与 **Phase 2（`triton-ascend` `AutoBlockify` 双 Die 动态窃取 + M3.3 原子/SSBuffer 修复）**。
+**当前进度（2026-12-14）**：
+- **Gate 0 + Layer 1–3 底层 IR 穿刺全闭环（原 P1 已完成）**：已在健康 A5 卡完成 `3.2.2`/`3.6.0.post2` 安全探针复验与 Layer 1–3 穿刺，证实纯 SIMD `PIPE_S` 标量原子（`llvm.hivm.atom.ADD.G.s32`）+ 3 KB `SSBuffer` Mode 4 可零 UB 税跑通满血 `128×128` Attention Fwd（详见 [`GATE0_A5_ATOMICS_AND_CV_SYNC_FINDINGS.md`](./GATE0_A5_ATOMICS_AND_CV_SYNC_FINDINGS.md)）。
+- **P2 已交付**：[`P2_COMPILER_INSIGHTS_AND_RFCS.md`](./P2_COMPILER_INSIGHTS_AND_RFCS.md) 与 [`HQ_LEADERSHIP_PROPOSAL.md`](./HQ_LEADERSHIP_PROPOSAL.md) 已同步全仓，供汇报与底层团队对接。
+- **当前立即可推主线**：单开分支 **`fix-compiler-atomic-claim`** 推进编译器层修复标量原子取号（`AutoBlockify` Per-Die 双游标动态窃取 + `SplitMixKernel` `SSBuffer` 广播 + `DelayedCrossCoreGSS` `while` 死锁修复）；Inductor Phase 1（M2.1–M2.4）按评审节奏协同推进。

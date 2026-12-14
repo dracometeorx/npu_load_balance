@@ -159,3 +159,5 @@
 - [`Ascend/AscendNPU-IR` MR #5280: Mixed CV copy forwarding and mixed-if scalar transfer](https://gitcode.com/Ascend/AscendNPU-IR/merge_requests/5280)
 - [`Ascend/AscendNPU-IR` MR #5297: Backfill writer-less tensor roots after `split-mix-kernel`](https://gitcode.com/Ascend/AscendNPU-IR/merge_requests/5297)
 - 本机 CANN `9.1.0` 实证：`/usr/local/Ascend/cann/include/pto/npu/a5/TPush.hpp:331`
+
+- 配套 P2 交付文档：[`P2_COMPILER_INSIGHTS_AND_RFCS.md`](./P2_COMPILER_INSIGHTS_AND_RFCS.md)、[`HQ_LEADERSHIP_PROPOSAL.md`](./HQ_LEADERSHIP_PROPOSAL.md)
