@@ -549,16 +549,25 @@ def analyze_attn_mlir(mlir_text: str):
     }
 
 
-def rewrite_attn_fwd_mlir(mlir_text: str, ssbuf_as: int, info: dict, alloc_ub_bits=None):
+def rewrite_attn_fwd_mlir(mlir_text: str, ssbuf_as: int, info: dict, alloc_ub_bits=None, atomic_mode: str = "scalar"):
     """Patch `_mix_aic` and `_mix_aiv` of the 128x128 Attention Fwd kernel for Dual-Die
-    lock-free hardware atomic work-stealing via SSBuffer (!llvm.ptr<11>) + Mode 4 PIPE_S."""
+    lock-free hardware atomic work-stealing via SSBuffer (!llvm.ptr<11>) + Mode 4 PIPE_S.
+
+    atomic_mode:
+      - "scalar": Call `llvm.hivm.atom.ADD.G.s32` DIRECTLY on AIV0's PIPE_S Scalar unit!
+                  Keeps pure SIMD CV-Mix (`hivm.vf_mode<SIMD>`), ZERO SIMT VF, ZERO 32 KiB
+                  SIMT DCache tax -> full 248 KiB UB available for full 128x128 D=128 Attention!
+      - "simt"  : Legacy Layer 2/3 1-warp SIMT VF fallback (216 KiB UB limit).
+    """
     alloc_ub_bytes = (alloc_ub_bits // 8) if alloc_ub_bits is not None else info["estimated_ub_top_bytes"]
-    if alloc_ub_bytes + 512 > 221184:
+    if atomic_mode == "simt" and alloc_ub_bytes + 512 > 221184:
         raise RuntimeError(
             f"UB COLLISION WITH 32 KiB SIMT DCACHE: kernel uses {alloc_ub_bytes} B "
             f"({alloc_ub_bytes/1024:.2f} KiB) > 216 KiB (221184 B) limit! "
-            f"Needs PIPE_S scalar hardware atomic (0 UB tax) or smaller UB footprint."
+            f"Use --atomic-mode scalar (0 UB tax) or smaller tile."
         )
+    if atomic_mode == "scalar" and alloc_ub_bytes > 253952:
+        raise RuntimeError(f"Kernel UB {alloc_ub_bytes} B exceeds 248 KiB hardware limit")
     _, _, _, mix_aic_bc, mix_aiv_bc = locate_bins()
     lib_dir = mix_aic_bc.parent
     aic_bc = lib_dir / "meta_op.aic.c310.O2.bc"
@@ -566,7 +575,7 @@ def rewrite_attn_fwd_mlir(mlir_text: str, ssbuf_as: int, info: dict, alloc_ub_bi
     host_bc = lib_dir / "host.O2.bc"
 
     extra_attrs = []
-    if "bishengir.shared-mem-dynamic-size" not in mlir_text:
+    if atomic_mode == "simt" and "bishengir.shared-mem-dynamic-size" not in mlir_text:
         extra_attrs.append('"bishengir.shared-mem-dynamic-size" = 221184 : i32')
     if "hivm.mix_aic_bitcode" not in mlir_text:
         extra_attrs.append(f'hivm.mix_aic_bitcode = #hivm.mix_aic_bitcode<"{mix_aic_bc}">')
@@ -587,9 +596,8 @@ def rewrite_attn_fwd_mlir(mlir_text: str, ssbuf_as: int, info: dict, alloc_ub_bi
 
     sync_req, sync_ack = info["chosen_sync_pair"]
     ev_id = info["chosen_aiv_event_id"]
-    # Place 4B UB slot strictly above compiler-allocated SIMD UB and strictly inside 216 KiB (221184 B)
-    ub_slot_off = ((alloc_ub_bytes + 255) // 256) * 256
-    smem_off = ub_slot_off + 256
+    ub_slot_off = ((alloc_ub_bytes + 255) // 256) * 256 if atomic_mode == "simt" else None
+    smem_off = (ub_slot_off + 256) if ub_slot_off is not None else None
     ssbuf_off = 2560
 
     aic_start = mlir_text.find("llvm.func @kernel_attn_fwd_steal_stub_mix_aic(")
@@ -601,11 +609,10 @@ def rewrite_attn_fwd_mlir(mlir_text: str, ssbuf_as: int, info: dict, alloc_ub_bi
     aic_chunk = mlir_text[aic_start:aiv_start]
     aiv_chunk = mlir_text[aiv_start:]
 
-    aiv_chunk = aiv_chunk.replace("hivm.vf_mode = #hivm.vf_mode<SIMD>", "hivm.vf_mode = #hivm.vf_mode<MIX>", 1)
-    aiv_chunk = aiv_chunk.replace('parallel_mode = "simd"', 'parallel_mode = "mix_simd_simt"', 1)
+    if atomic_mode == "simt":
+        aiv_chunk = aiv_chunk.replace("hivm.vf_mode = #hivm.vf_mode<SIMD>", "hivm.vf_mode = #hivm.vf_mode<MIX>", 1)
+        aiv_chunk = aiv_chunk.replace('parallel_mode = "simd"', 'parallel_mode = "mix_simd_simt"', 1)
 
-    # Anchor in both _mix_aic and _mix_aiv: `local_tid = tl.load(Cursor + cur_off, volatile=True)`
-    # followed immediately by `icmp "sge" %tid, ...`
     anchor_pat = re.compile(
         r'^(\s*)(%\d+)\s*=\s*llvm\.load\s+(%\d+)\s*:\s*!llvm\.ptr<1>\s*->\s*i32\s*\n'
         r'(\s*%\d+\s*=\s*llvm\.icmp\s+"sge"\s+\2,)',
@@ -634,7 +641,15 @@ def rewrite_attn_fwd_mlir(mlir_text: str, ssbuf_as: int, info: dict, alloc_ub_bi
         raise RuntimeError("Could not locate Cursor anchor load in _mix_aiv")
     ind_v, tid_v, cur_ptr_v, next_v = m_aiv.group(1), m_aiv.group(2), m_aiv.group(3), m_aiv.group(4)
 
-    vf_simt = """  llvm.func @claim_one_vf_simt(%cursor: !llvm.ptr<1>, %ub_slot: !llvm.ptr<6>, %smem: !llvm.ptr<6> {hivm.shared_memory}) attributes {hivm.func_core_type = #hivm.func_core_type<AIV>, hivm_regbaseintrins.cconv = #hivm_regbaseintrins.simt_entry<32>, noinline = false, nvvm.kernel = 1 : ui1, nvvm.reqntid = array<i32: 32>} {
+    if atomic_mode == "scalar":
+        vf_simt = ""
+        aiv0_claim_body = (
+            f"{ind_v}%l3v_c1 = llvm.mlir.constant(1 : i32) : i32\n"
+            f"{ind_v}%l3v_c0 = llvm.mlir.constant(0 : i32) : i32\n"
+            f'{ind_v}%l3v_tid0 = llvm.call_intrinsic "llvm.hivm.atom.ADD.G.s32"({cur_ptr_v}, %l3v_c1, %l3v_c0) : (!llvm.ptr<1>, i32, i32) -> i32\n'
+        )
+    else:
+        vf_simt = """  llvm.func @claim_one_vf_simt(%cursor: !llvm.ptr<1>, %ub_slot: !llvm.ptr<6>, %smem: !llvm.ptr<6> {hivm.shared_memory}) attributes {hivm.func_core_type = #hivm.func_core_type<AIV>, hivm_regbaseintrins.cconv = #hivm_regbaseintrins.simt_entry<32>, noinline = false, nvvm.kernel = 1 : ui1, nvvm.reqntid = array<i32: 32>} {
     %t = hivm_regbaseintrins.thread_id_x
     %z = llvm.mlir.constant(0 : i32) : i32
     %is0 = llvm.icmp "eq" %t, %z : i32
@@ -648,6 +663,18 @@ def rewrite_attn_fwd_mlir(mlir_text: str, ssbuf_as: int, info: dict, alloc_ub_bi
     llvm.return
   }
 """
+        aiv0_claim_body = (
+            f"{ind_v}%l3v_t32 = llvm.mlir.constant(32 : i64) : i64\n"
+            f"{ind_v}%l3v_t1 = llvm.mlir.constant(1 : i64) : i64\n"
+            f"{ind_v}%l3v_uboff = llvm.mlir.constant({ub_slot_off} : i64) : i64\n"
+            f"{ind_v}%l3v_ubslot = llvm.inttoptr %l3v_uboff : i64 to !llvm.ptr<6>\n"
+            f"{ind_v}%l3v_smoff = llvm.mlir.constant({smem_off} : i64) : i64\n"
+            f"{ind_v}%l3v_smem = llvm.inttoptr %l3v_smoff {{hivm.shared_memory}} : i64 to !llvm.ptr<6>\n"
+            f"{ind_v}hivm_regbaseintrins.intrins.launch_func @claim_one_vf_simt threads in (%l3v_t32, %l3v_t1, %l3v_t1) args({cur_ptr_v}, %l3v_ubslot, %l3v_smem) : !llvm.ptr<1>, !llvm.ptr<6>, !llvm.ptr<6>\n"
+            f'{ind_v}"hivm.intr.hivm.SET.FLAG.IMM"() <{{event_id = {ev_id} : i64, set_pipe = 1 : i64, wait_pipe = 0 : i64}}> : () -> ()\n'
+            f'{ind_v}"hivm.intr.hivm.WAIT.FLAG.IMM"() <{{event_id = {ev_id} : i64, set_pipe = 1 : i64, wait_pipe = 0 : i64}}> : () -> ()\n'
+            f"{ind_v}%l3v_tid0 = llvm.load %l3v_ubslot : !llvm.ptr<6> -> i32\n"
+        )
 
     aiv_repl = (
         f'{ind_v}%l3v_sub = "hivm.intr.hivm.GET.SUBBLOCKID"() : () -> i64\n'
@@ -657,16 +684,7 @@ def rewrite_attn_fwd_mlir(mlir_text: str, ssbuf_as: int, info: dict, alloc_ub_bi
         f"{ind_v}%l3v_ssptr = llvm.inttoptr %l3v_ssoff : i64 to !llvm.ptr<{ssbuf_as}>\n"
         f"{ind_v}llvm.cond_br %l3v_is0, ^bb_l3_aiv0, ^bb_l3_aiv1\n"
         f"  ^bb_l3_aiv0:\n"
-        f"{ind_v}%l3v_t32 = llvm.mlir.constant(32 : i64) : i64\n"
-        f"{ind_v}%l3v_t1 = llvm.mlir.constant(1 : i64) : i64\n"
-        f"{ind_v}%l3v_uboff = llvm.mlir.constant({ub_slot_off} : i64) : i64\n"
-        f"{ind_v}%l3v_ubslot = llvm.inttoptr %l3v_uboff : i64 to !llvm.ptr<6>\n"
-        f"{ind_v}%l3v_smoff = llvm.mlir.constant({smem_off} : i64) : i64\n"
-        f"{ind_v}%l3v_smem = llvm.inttoptr %l3v_smoff {{hivm.shared_memory}} : i64 to !llvm.ptr<6>\n"
-        f"{ind_v}hivm_regbaseintrins.intrins.launch_func @claim_one_vf_simt threads in (%l3v_t32, %l3v_t1, %l3v_t1) args({cur_ptr_v}, %l3v_ubslot, %l3v_smem) : !llvm.ptr<1>, !llvm.ptr<6>, !llvm.ptr<6>\n"
-        f'{ind_v}"hivm.intr.hivm.SET.FLAG.IMM"() <{{event_id = {ev_id} : i64, set_pipe = 1 : i64, wait_pipe = 0 : i64}}> : () -> ()\n'
-        f'{ind_v}"hivm.intr.hivm.WAIT.FLAG.IMM"() <{{event_id = {ev_id} : i64, set_pipe = 1 : i64, wait_pipe = 0 : i64}}> : () -> ()\n'
-        f"{ind_v}%l3v_tid0 = llvm.load %l3v_ubslot : !llvm.ptr<6> -> i32\n"
+        f"{aiv0_claim_body}"
         f"{ind_v}llvm.store volatile %l3v_tid0, %l3v_ssptr : i32, !llvm.ptr<{ssbuf_as}>\n"
         f'{ind_v}"hivm.intr.hivm.SET.INTRA.BLOCKI.mode"() <{{pipe = 0 : i64, sync_id = {sync_req} : i64}}> : () -> ()\n'
         f'{ind_v}"hivm.intr.hivm.WAIT.INTRA.BLOCKI.mode"() <{{pipe = 0 : i64, sync_id = {sync_ack} : i64}}> : () -> ()\n'
@@ -683,6 +701,7 @@ def rewrite_attn_fwd_mlir(mlir_text: str, ssbuf_as: int, info: dict, alloc_ub_bi
 
     patched = prefix + aic_chunk + vf_simt + aiv_chunk
     rw_meta = {
+        "atomic_mode": atomic_mode,
         "ssbuf_addrspace": ssbuf_as,
         "ssbuf_offset": ssbuf_off,
         "ub_slot_offset": ub_slot_off,
@@ -956,7 +975,26 @@ def cpu_attn_reference(q_cpu, k_cpu, v_cpu, kv_num, kv_idx, kv_part, block_m, bl
     return out, lse
 
 
-def launch_attn_steal_hybrid(npubin_path: Path, grid_size: int, args_tuple, inter_cache_num=None, intra_cache_num=None):
+def launch_attn_steal_hybrid(npubin_path: Path, grid_size: int, args_tuple, inter_cache_num=None, intra_cache_num=None, atomic_mode: str = "scalar"):
+    extra = {}
+    if inter_cache_num is not None:
+        extra["buf_slot_num_of_crosscore"] = inter_cache_num
+    if intra_cache_num is not None:
+        extra["buf_slot_num_of_veccore"] = intra_cache_num
+
+    if atomic_mode == "scalar":
+        # Pure SIMD CV-Mix! No SIMT launcher override, no 32 KiB SIMT DCache tax -> FULL 248 KiB UB!
+        kernel_attn_fwd_steal_stub[(grid_size,)](
+            *args_tuple,
+            compile_mode="simd_simt_template",
+            multibuffer=False,
+            enable_dynamic_cv_pipeline=False,
+            enable_ubuf_saving=True,
+            ir_override=str(npubin_path),
+            **extra,
+        )
+        return
+
     from triton.runtime import driver
 
     orig_launcher_cls = driver.active.launcher_cls
@@ -973,11 +1011,6 @@ def launch_attn_steal_hybrid(npubin_path: Path, grid_size: int, args_tuple, inte
             super().__init__(src, metadata)
 
     driver.active.launcher_cls = _AttnMixSimtLauncher
-    extra = {}
-    if inter_cache_num is not None:
-        extra["buf_slot_num_of_crosscore"] = inter_cache_num
-    if intra_cache_num is not None:
-        extra["buf_slot_num_of_veccore"] = intra_cache_num
     try:
         kernel_attn_fwd_steal_stub[(grid_size,)](
             *args_tuple,
@@ -1006,6 +1039,7 @@ def run_silicon(
     inter_cache_num=None,
     intra_cache_num=None,
     cv_pipeline_mode=None,
+    atomic_mode: str = "scalar",
 ):
     target = triton.runtime.driver.active.get_current_target()
     arch = str(getattr(target, "arch", target))
@@ -1026,6 +1060,7 @@ def run_silicon(
         "head_dim": head_dim,
         "block_m": block_m,
         "block_n": block_n,
+        "atomic_mode": atomic_mode,
         "ssbuf_addrspace": ssbuf_as,
         "stages": {},
     }
@@ -1063,7 +1098,9 @@ def run_silicon(
             )
             info = analyze_attn_mlir(before_mlir)
             info["alloc_ub_bytes"] = (alloc_ub_bits // 8) if alloc_ub_bits is not None else None
-            patched_mlir, rw_meta = rewrite_attn_fwd_mlir(before_mlir, ssbuf_as, info, alloc_ub_bits=alloc_ub_bits)
+            patched_mlir, rw_meta = rewrite_attn_fwd_mlir(
+                before_mlir, ssbuf_as, info, alloc_ub_bits=alloc_ub_bits, atomic_mode=atomic_mode
+            )
             safe, checks = static_safety_gate_attn(patched_mlir, rw_meta["sync_req"], rw_meta["sync_ack"])
             if not safe:
                 report["stages"][sname] = {"status": "gate_rejected", "checks": checks, "info": info}
@@ -1102,7 +1139,9 @@ def run_silicon(
 
         # Warmup + correctness check
         launch_attn_steal_hybrid(
-            npubin_path, g, dyn_args, inter_cache_num=inter_cache_num, intra_cache_num=intra_cache_num
+            npubin_path, g, dyn_args,
+            inter_cache_num=inter_cache_num, intra_cache_num=intra_cache_num,
+            atomic_mode=atomic_mode,
         )
         torch.npu.synchronize()
 
@@ -1218,6 +1257,7 @@ def run_silicon(
                 lambda: launch_attn_steal_hybrid(
                     npubin_path, g, dyn_args,
                     inter_cache_num=inter_cache_num, intra_cache_num=intra_cache_num,
+                    atomic_mode=atomic_mode,
                 ),
                 pre_fn=lambda: cursor.zero_(),
             )
@@ -1256,6 +1296,12 @@ def main():
     parser.add_argument("--inter-cache-num", type=int, default=None)
     parser.add_argument("--intra-cache-num", type=int, default=None)
     parser.add_argument("--cv-pipeline-mode", default=None, help="Optional --set-cv-pipeline-mode value (e.g. off)")
+    parser.add_argument(
+        "--atomic-mode",
+        choices=["scalar", "simt"],
+        default="scalar",
+        help="'scalar': direct PIPE_S llvm.hivm.atom.ADD.G.s32 (pure SIMD, 0 UB tax, full 248 KiB UB); 'simt': 1-warp SIMT VF (216 KiB UB limit)",
+    )
     parser.add_argument("--grid", type=int, default=28)
     parser.add_argument("--bench-iters", type=int, default=15)
     parser.add_argument(
@@ -1291,7 +1337,9 @@ def main():
         if args.phase == "inspect":
             return 0
 
-        patched_mlir, rw_meta = rewrite_attn_fwd_mlir(before_mlir, ssbuf_as, info, alloc_ub_bits=alloc_ub_bits)
+        patched_mlir, rw_meta = rewrite_attn_fwd_mlir(
+            before_mlir, ssbuf_as, info, alloc_ub_bits=alloc_ub_bits, atomic_mode=args.atomic_mode
+        )
         safe, checks = static_safety_gate_attn(patched_mlir, rw_meta["sync_req"], rw_meta["sync_ack"])
         print(f"[compile-check] safety_gate={safe} checks={checks}")
         if not safe:
@@ -1325,6 +1373,7 @@ def main():
             "--block-n", str(args.block_n),
             "--grid", str(args.grid),
             "--bench-iters", str(args.bench_iters),
+            "--atomic-mode", str(args.atomic_mode),
             "--out-dir", str(out_dir),
         ]
         if args.inter_cache_num is not None:
@@ -1334,7 +1383,7 @@ def main():
         if args.cv_pipeline_mode is not None:
             cmd += ["--cv-pipeline-mode", str(args.cv_pipeline_mode)]
         print(
-            f"[layer3-attn] Launching {args.block_m}x{args.block_n} (D={args.head_dim}, L={args.seq_len}) Attention Fwd on physical NPU {card_id} "
+            f"[layer3-attn] Launching {args.block_m}x{args.block_n} (D={args.head_dim}, L={args.seq_len}, atomic={args.atomic_mode}) Attention Fwd on physical NPU {card_id} "
             f"(health={card_info['health']}, temp={card_info['temperature']}C)",
             flush=True,
         )
@@ -1353,6 +1402,7 @@ def main():
         inter_cache_num=args.inter_cache_num,
         intra_cache_num=args.intra_cache_num,
         cv_pipeline_mode=args.cv_pipeline_mode,
+        atomic_mode=args.atomic_mode,
     )
     report["physical_card"] = int(os.environ["NPU_PREFLIGHT_DEVICE"])
     report["card_health"] = os.environ.get("NPU_PREFLIGHT_HEALTH", "unknown")
