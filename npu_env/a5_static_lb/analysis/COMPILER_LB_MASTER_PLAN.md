@@ -23,7 +23,10 @@
 
 ## 二、Gate 0（前置必过门禁）：动态任务窃取（Dynamic Work-Stealing）终审实机穿刺
 
-> **当前状态（2026-12-12 已全链路闭环 → 触发场景 A）**：`triton-ascend 3.2.2` 与 `3.6.0.post2` 双版本 IR 穿刺、A5（`dav-3510`）硬件/AscendNPU-IR 核查、以及 `ascend-950pr` 与隔离区健康 A5 卡（`Health=OK`）实机交叉复验已全部完成且结果一致——**现状下动态任务窃取为明确 `NO-GO`**（非硬件不可修，A5 已有 `SSBuffer` + Mode 4 `PIPE_S` + 标量硬件原子，但 `triton-ascend` / `AscendNPU-IR` 尚未接通），**主线正式锁定 Phase 1（M2.1–M2.4）**。完整跨 Agent 同步证据见 **[`GATE0_A5_ATOMICS_AND_CV_SYNC_FINDINGS.md`](./GATE0_A5_ATOMICS_AND_CV_SYNC_FINDINGS.md)**。
+> **当前状态（2026-12-14 Gate 0 + Layer 1–3 底层 IR 穿刺全闭环）**：
+> - **现状不改编译器（Gate 0）**：`triton-ascend 3.2.2` / `3.6.0(.post2)` 下原生原子仍为 **`NO-GO`**（软件 `sync_block_lock` 串行/死锁）；
+> - **底层 IR 穿刺终极突破（Layer 1–3）**：已在健康 A5 卡（`NPU 3, Health=OK`）上证实 **纯 SIMD CV-Mix 模式可直接发射 A5 `PIPE_S` 标量硬件原子 `llvm.hivm.atom.ADD.G.s32` + 3 KB 片上 `SSBuffer (!llvm.ptr<11>)` + Mode 4 `PIPE_S` 广播**，**零 SIMT、0 B UB 税、完整保住 `248 KiB` UB**，满血 **`128×128, D=128, L=4096`** Attention Fwd 实测 `causal` 打平 M1.2（`565.77 vs 565.34 µs`）、`doc_skew` `-4.1%`、`flex_burst` 反超 **`2.17×`**（`274.09 vs 595.51 µs`）；
+> - **最终分工**：静态已知 Mask 走静态双 Die 降序蛇形；任意动态 Mask 走 **`AutoBlockify` Per-Die 双游标动态任务窃取**（前提：修通 M3.3 原子与 `SSBuffer` 广播 Pass）；单瓦片热点列（低并发 2–4 核）并行对比独立规约核、核内自旋锁与 FP32 硬件原子加。完整证据见 **[`GATE0_A5_ATOMICS_AND_CV_SYNC_FINDINGS.md`](./GATE0_A5_ATOMICS_AND_CV_SYNC_FINDINGS.md)**。
 >
 > **目标**：在正式锁定编译器架构前，对“类 NVIDIA FA3 / Blackwell CLC 的片内动态原子任务窃取”做**穷尽式实机穿刺**——不仅覆盖 `triton-ascend 3.2.2`，更覆盖兼容 CANN 9.1.0 的最新版本 **`triton-ascend 3.6.0.post2`**（源码审计显示其 `AtomicCASConverter` 已升级为 `hfusion::AtomicCasOp` 且支持 Ascend 950 SIMT `__builtin_indirect_atomic`），给出**无争议的 GO / NO-GO 终审结论**。
 
@@ -119,7 +122,7 @@
 | :--- | :--- | :--- | :--- |
 | **M3.1** | BiShengIR / HIVM 内存与流水 Pass | 多个顺序 `for` 循环累加同一 `acc / dq / dk / dv` 时，HIVM 重复分配 Fixpipe UB 缓冲导致 248 KiB 溢爆，并在循环边界排空 `inter_cache_num=2` CV 软流水（实测 M1.3 `W=1024` 亏 `+28%~+52%`） | 实现**跨顺序循环的 L0C/Fixpipe 累加器生命周期合并**与 **相邻循环间 CV 软流水衔接**，使 `full` + `partial` 拆分不再付出断流和 UB 翻倍代价 |
 | **M3.2** | `TritonToLinalg` / UB 优化 Pass | `mask_in` 中 2D `int32` 广播（如 `(q_offs[:,None] >= k_offs[None,:]) & (doc_q[:,None] == doc_k[None,:])`）在 `128×128` 下物化多张 64 KiB UB 缓冲触发 512 KiB UB 溢出 | 在 UB 分配前对 1D 广播比较表达式做 **子块分条求值（Strip-Mining）+ bool 紧缩融合**，将掩码求值峰值 UB 压至 `<= 32 KiB` |
-| **M3.3** | `LoadStoreConverter.cpp` + HIVM 原子 Pass | `AtomicRMWConverter` 对无 mask 返回旧值的标量 `atomic_add` 错误下沉为非原子 `memref::CopyOp + hivm::StoreOp`；CV Mix `while` 内缺乏无锁标量原子（视 Gate 0 最终结论细化） | 修复 `hasUsedReturn` 路径保证真原子语义；在 Ascend 950PR 上完善硬件标量 CAS/fetch-add 与 **1 AIC : 2 AIV 核组同步领号**支持 |
+| **M3.3** | `LoadStoreConverter.cpp` + `HIVMToLLVM` + `SplitMixKernel` + `AutoBlockify` | 标量 `atomic_add`/`atomic_cas` 退化为软件 `sync_block_lock` 28 核串行或死锁；CV-Mix `SplitMixKernel` 缺 AIV→AIC 控制标量传递；`DelayedCrossCoreGSS` 在 `scf.while + dynamic_cv_pipeline` 下把后置 `WAIT.INTRA.BLOCKI` 错插进 AIC `^bb0` 致 AB-BA 死锁（Layer 1–3 已全量实证） | 在 A5 (`dav-c310`) 纯 SIMD `PIPE_S` 直接发射 `llvm.hivm.atom.ADD.G.s32`（0 B UB 税，保住完整 `248 KiB` UB）；在 `SplitMixKernel` 补齐 Leader AIV0 → 3 KB `SSBuffer (!llvm.ptr<11>)` + Mode 4 `PIPE_S` 三核广播；修复 `DelayedCrossCoreGSS` `while` 死锁；在 `AutoBlockify` 落地 **Per-Die 双游标动态任务窃取**模式 |
 | **M3.4** | `triton-ascend` Autotune / Heuristic | 缺乏长度敏感默认 key，且对 `64×64` 小块开启 `L0C="no-limit" + inter_cache_num=2` 时同步气泡暴涨（实测慢 `35%–50%`） | 在编译器自动多缓冲策略中引入**块计算量阈值保护**（小 Tile 禁用跨核 Workspace 多缓冲），防止负优化 |
 | **M3.5** | BiShengIR `hivm-bind-sub-block` 与 CV `sync_block` Pass | M1.2/M1.3 已实锤两类 Pass 缺陷：① 运行时偏移的 `tl.make_block_ptr(..., boundary_check=(0,1))` 触发 `hivm-bind-sub-block revert`（482.5 KiB UB 溢爆）；② 尾写回处 `scf.if` 触发 `sync_block_set` 错位 + CSE 原地 bufferization 竞态，以及双通道融合 kernel `flag >= 8` 异常 | 补齐动态偏移块指针的 sub-block 切分支持；在 CV 分离 Pass 中修正跨 `scf.if` 边界的 `sync_block_set/wait` 作用域与 CSE 别名检查 |
 
@@ -145,4 +148,4 @@
     └── [Phase 2: triton-ascend RFC/补丁 (M3.1–M3.5, 并行推进)]
 ```
 
-**当前进度（2026-12-12）**：Gate 0 双版本 IR 终审、A5 硬件核查及健康卡实机复验已全链路闭环并触发场景 A（详见证据库 [`GATE0_A5_ATOMICS_AND_CV_SYNC_FINDINGS.md`](./GATE0_A5_ATOMICS_AND_CV_SYNC_FINDINGS.md)）；接下来主线正式进入 **Phase 1（`torch_npu._inductor` M2.1 → M2.2 → M2.3 → M2.4）**，并行整理 **Phase 2（M3.1–M3.5）** 社区 RFC。
+**当前进度（2026-12-14）**：Gate 0 与 Layer 1–3 底层 IR 穿刺（含健康卡 `NPU 3` 满血 `128×128` 纯 SIMD `PIPE_S` 标量原子 + `SSBuffer` 动态窃取实测）已全链路闭环（详见 [`GATE0_A5_ATOMICS_AND_CV_SYNC_FINDINGS.md`](./GATE0_A5_ATOMICS_AND_CV_SYNC_FINDINGS.md)）；接下来并行推进 **Phase 1（`torch_npu._inductor` 静态快路径 + `mask_out` + 热点列切分对比）** 与 **Phase 2（`triton-ascend` `AutoBlockify` 双 Die 动态窃取 + M3.3 原子/SSBuffer 修复）**。

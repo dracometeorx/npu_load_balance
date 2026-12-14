@@ -1,23 +1,25 @@
 # Ascend A5 Gate 0 原子锁穿刺与 1 AIC : 2 AIV 核间同步架构核查（跨 Agent 同步文档）
 
 > **文档定位**：跨 Agent / 跨会话权威事实同步基线（Single Source of Truth）。任何接入本项目的 Agent 请先读本文与 [`COMPILER_LB_MASTER_PLAN.md`](./COMPILER_LB_MASTER_PLAN.md)，避免重复踩坑或基于旧架构惯性做出误判。  
-> **最后更新**：2026-12-12（隔离区健康卡复验完成，Gate 0 全链路闭环）  
-> **硬件与范围红线**：**仅面向 Ascend A5（`Ascend950PR` / `950DT`，架构版本 `dav-3510` / `__NPU_ARCH__=3510`），严禁引入 Atlas A2/A3（`2201`）假设或兼容负担**；远端 `ascend-950pr` 容器内 **CANN `9.1.0` 保持不动**；5 号卡永久排除（`NPU_PREFLIGHT_RETRY_AFTER='{"5": 9999999999}'`）。
+> **最后更新**：2026-12-14（完成 Layer 1–3 底层 IR 穿刺及健康卡 NPU 3 纯 SIMD `PIPE_S` 标量原子 `128×128` Attention Fwd 全链路闭环）  
+> **硬件与范围红线**：**仅面向 Ascend A5（`Ascend950PR` / `950DT`，架构版本 `dav-3510` / `__NPU_ARCH__=3510`），严禁引入 Atlas A2/A3（`2201`）假设或兼容负担**；远端 `ascend-950pr` 宿主机镜像已于 2026-12-13 更新为 `CANN 9.2.0 + Triton-Ascend 3.6.0 + Torch-npu 2.10.0.post7`（禁止擅自改动 CANN）；5 号卡永久排除（`NPU_PREFLIGHT_RETRY_AFTER='{"5": 9999999999}'`）。
 
 ---
 
 ## 一、TL;DR（跨 Agent 30 秒同步结论）
 
-1. **Gate 0 现状裁决（即插即用）— `NO-GO`**：
-   - 在 **`triton-ascend 3.2.2`** 和最新 **`triton-ascend 3.6.0.post2`**（均在 CANN `9.1.0` 上测试）的默认 SIMD / CV-Mix 管线下，**利用 Triton 原子原语实现 28 核 Attention 动态任务窃取为明确 `NO-GO`**。
-   - 根因：编译器未发射无锁硬件原子，而是回退到软件 `hivm.hir.sync_block_lock`（导致 28 核串行排队或循环内死锁），且 CV-Mix 核在 `3.2.2` 直接崩溃、在 `3.6.0.post2` 出现 AIC 读未初始化 `cbuf` 失步；`--pure-simt` 虽能编出硬件 `llvm.hivm.atom.*.G.s32`，但会把 `tl.dot` 降级为标量 `fmuladd`，无法使用 Cube。
-2. **A5 硬件与编译器可修复性（重要纠偏）— `可修复，非硬件死结`**：
-   - **不要把旧架构 NPU220（A2/A3）CV 通信必须走 GM 的限制套在 A5 上！**
-   - Ascend A5（`dav-3510`）硬件已经配齐动态窃取所需全部原语：**3 KB 片上 `SSBuffer`（`__ssbuf__`）** + **Mode 4 `PIPE_S` 单流水线核间同步** + **`PIPE_S` 标量硬件原子（`asc_atomic_add/cas/exch`）** + **SIMD/SIMT/Cube 混编**。
-   - Gate 0 遇到的全部缺陷 100% 属于开源的 **`triton-ascend` + `AscendNPU-IR (BiShengIR)`** 尚未对接到位的编译器工程缺口（上游社区已在 `AscendNPU-IR` Issue #1010 / MR #5280 / MR #5297 与 `triton-ascend` PR #1865 中持续施工）。
-3. **项目落地方向最终锁定（触发 Master Plan 分支 A）**：
-   - **主线（Attention 负载均衡落地 `torch_npu._inductor`）**：**100% 锁定零 D2H 设备侧双 Die 确定性规划器（M2.2）+ 结构化 Mask $O(1)$ 快路径（M2.4）+ `mask_out` UB 解耦缓存（M2.1）**。即便未来把编译器修通，对“启动前 `BlockMask` 已 100% 已知负载分布”的 Attention 而言，设备侧确定性规划仍同时具备双 Die 亲和、解决单热点瓦片（Split-Q / Stream-K）与零 GM 原子竞争优势。
-   - **支线（底层编译器演进 M3.3）**：将本文 IR 铁证整理为高质量 Issue / RFC 推给 `triton-ascend` / `AscendNPU-IR`，推动补齐 A5 `PIPE_S` 标量硬件原子与 `SplitMixKernel` 经 `SSBuffer` 广播控制标量，作为生态/底座长期输入，不阻塞主线交付。
+1. **Gate 0 现状裁决（不改编译器直接用）— `NO-GO`**：
+   - 在原生 **`triton-ascend 3.2.2` / `3.6.0(.post2)`** 下，直接用 Triton 原子原语写 Attention 动态任务窃取为明确 `NO-GO`（默认 SIMD/CV-Mix 退化为软件 `hivm.hir.sync_block_lock` 28 核串行或死锁，`--pure-simt` 漏加 `tid==0` 保护导致 1024 线程踩踏且无法调用 Cube）。
+2. **底层 IR 穿刺终极实证（2026-12-14 重大突破）— `纯 SIMD CV-Mix 无锁动态窃取 100% 可行且零 UB 税`**：
+   - 通过底层 HIVM/LLVM IR 改写 + `hivmc-a5` 编译注入，已连续打通 **Layer 1（硬件 `atom.ADD`/CAS/EXCH 锁）→ Layer 2（SIMD+SIMT 混编）→ Layer 3（1 AIC : 2 AIV Cube+SIMD+`SSBuffer`）→ 真实满血 `128×128, D=128` Attention Fwd**；
+   - **最核心发现**：`bisheng` (`dav-c310-vec`) 原生支持在 **纯 SIMD AIV 的 Scalar 单元 (`PIPE_S`)** 直接发射 **`llvm.hivm.atom.ADD.G.s32`**，搭配 **3 KB 片上 `SSBuffer`（`!llvm.ptr<11>`）+ Mode 4 `PIPE_S` 三核握手**，**完全不启 SIMT、0 字节 UB 税、完整保住 `248 KiB` UB**（`128×128` 占 `234.81 KiB` 直接装下）。
+   - 健康卡 `NPU 3 (Health=OK)` 实测 `L=4096, 128×128, H_q=32, H_kv=4, D=128`（与 M1.2 逐位一致 `0.0e+00`，100% 双 Die 亲和）：
+     - `causal`：**`565.77 µs`** vs M1.2 黄金双 Die 降序蛇形 `565.34 µs`（**`0.999×`，几乎零开销**）；
+     - `doc_skew`（前半长文档 + 后半 128 短文档）：**`227.58 µs`** vs M1.2 `218.31 µs`（降级 **`4.1%`**，轻 tile 下缺跨 block 流水掩盖）；
+     - `flex_burst`（极端不规则 FlexAttention 稀疏热点）：**`274.09 µs`** vs M1.2 `595.51 µs`（**动态窃取反超 `2.17×`**，零 D2H、零规划核）。
+3. **最终项目落地分工（两层协同）**：
+   - **最优调度策略**：已知静态 Mask（Causal / SWA）走 **静态双 Die 降序蛇形编排**；任意动态不规则 Mask 走 **双 Die 分区动态任务窃取**；
+   - **编译器落地位置**：`triton-ascend` **`AutoBlockify`**（扩展支持 Per-Die 双游标动态窃取）+ `AscendNPU-IR` `HIVMToLLVM`（`PIPE_S` `llvm.hivm.atom.ADD.G.s32`）+ `SplitMixKernel`（Leader AIV0 + `SSBuffer` Mode 4 广播）+ 修复 `DelayedCrossCoreGSS` `scf.while` 死锁；同时 `torch_npu._inductor` 继续承担 `mask_out` UB 解耦（M2.1）、短序列 Tile 选型（M2.3）及热点列切分（M2.2：低并发 2–4 核热点列并行探索对比 **独立规约核（强确定性）** vs **核内低并发自旋锁** vs **FP32 硬件原子加**）。
 
 ---
 
@@ -113,27 +115,35 @@
 
 ---
 
-## 五、架构把关结论：即便修通，Attention 主线仍选设备侧确定性规划（C2）
+## 五、底层 IR 穿刺全三层实证（Layer 1 → Layer 2 → Layer 3 → 满血 `128×128` Attention Fwd）
 
-把硬件能力核查清楚后，**动态窃取（修通后理想态）vs 设备侧零 D2H 确定性规划（C2）**在 A5 Attention 上的真实对比如下：
+为绕开当前 `triton-ascend` 标量原子 bug 并实测 A5 硬件上限，我们在 `gate0-a5-atomics` 分支完成了 4 组递进式底层 IR 穿刺（均经 `hivmc-a5` 编译 `.npubin` 并通过 Triton `ir_override` 启动，全量 0 `sync_block_lock`、0 重领、0 漏领、0 死锁）：
 
-| 维度 | 修通后的 A5 动态原子窃取（Per-Die 计数器 + `SSBuffer` 广播） | 设备侧零 D2H 确定性规划（M2.2）+ 结构化快路径（M2.4） |
-| :--- | :--- | :--- |
-| **双 Die L2 亲和** | 需改用 Per-Die 双计数器才可保亲和（否则跨 Die 打碎 L2） | **原生双 Die 分区**（已实测 `mte2` 降 `3–10 pp`、核频 `+72..+136 MHz`） |
-| **单瓦片热点（Sink 列 / 极端偏斜列）** | **无解**：单个巨型瓦片被一核抢走后其余 27 核干等，仍必须额外做 Split-Q / Stream-K | **原生支持 Selective Split-Q / Die 内前缀和 Stream-K**，可把热点压至 `max/mean → 1.00x` |
-| **GM 原子竞争 & 内存屏障** | `PIPE_S` 标量原子绕过 DCache 直打 GM + `DSB_ALL`，短 tile (`64×64`) 下仍有竞争与屏障开销 | **零 GM 原子竞争**，主核全程只读 L2 常驻静态规划表 |
-| **跨 Tile 流水线** | 需用 `SSBuffer` 多槽预取队列掩盖广播延迟，同步状态机复杂 | AIC 与 2 AIV 各自直接按 `task_list` 推进，**0 额外 CV 控制流同步** |
-| **工程交付周期** | 需深度改造 `triton-ascend` + `AscendNPU-IR` `SplitMixKernel` / `SyncSolver`（中大型底座工程） | 直接落在 `torch_npu._inductor`（M2.1–M2.4），不依赖改 `BiShengIR` 即可全量交付并支持 ACL Graph |
-| **真正适合动态窃取的场景** | 启动前**无法预知**负载的场景（MoE 动态路由、核内动态早停、异构降频自愈） | 启动前 **`BlockMask` 已 100% 已知每个 tile 工作量**的全部 Attention（Causal / SWA / Sink / FlexAttention） |
-
-### 行动项（给所有后续 Agent）
-1. **停止继续探索“在现有 `triton-ascend` 上用原子指令做 Attention 动态任务窃取”**。
-2. **主线进入 Phase 1（`torch_npu._inductor` M2.1 → M2.2 → M2.3 → M2.4）**，按 [`COMPILER_LB_MASTER_PLAN.md`](./COMPILER_LB_MASTER_PLAN.md) 推进。
-3. **底座支线（M3.3）**：以本文第 2–4 节的 `.ttadapter` / `kernel.npuir.mlir` 铁证与上游 Issue 关联为基础，整理提交 `triton-ascend` / `AscendNPU-IR` 演进 RFC。
+| 穿刺阶段 | 脚本与实机 JSON 归档 | 架构模式 & 关键 IR 机制 | 实机核心指标 |
+| :--- | :--- | :--- | :--- |
+| **Layer 1**<br>纯硬件原子原语 | `probe_layer1_ir_atomics.py`<br>`layer1_ir_atomics_alarm_950pr_summary.json` | `--pure-simt` 补 `thread_id_x == 0` 门卫 + 去 `sync_threads` + `clock64` | 28/28 核 `N=1024 × 20` 轮全通；`atom.ADD` 单核 **`0.21 µs`**，双 Die 双游标极限争用 **`3.05 µs`**（快单游标 `1.54×`，快 `CAS`/`EXCH` 锁 **`24–31×`**）；双核低并发 `EXCH` 锁仅 `~0.8 µs` |
+| **Layer 2**<br>AIV SIMD+SIMT 混编 | `probe_layer2_simd_simt_steal.py`<br>`layer2_simd_simt_ub_alarm_950pr_summary.json` | 256B/cycle RegBase SIMD + 1-warp SIMT `atom.ADD` + 片上 UB 偏移传 `tid` + `--disable-ffts` | 28/28 核 `max_err=4.77e-07`；Attention 粒度额外开销 `~1.86 µs/tile`；偏斜向量负载快 Chunk **`4.34×`** / 快 RR **`4.18×`** |
+| **Layer 3 (合成)**<br>1 AIC : 2 AIV Cube+SSBuffer | `probe_layer3_cv_mix_steal.py`<br>`layer3_cv_mix_ssbuf_950pr_summary.json` | Leader AIV0 (`GET.SUBBLOCKID==0`) 抢号 → 3 KB 片上 `SSBuffer` (`!llvm.ptr<11>`) + Mode 4 `PIPE_S` 三核握手 → AIC Cube `mmad` + `L0C→UB` Fixpipe + AIV SIMD | 6/6 阶段全通，0 错配；3 核 `SSBuffer` 广播仅增 `~0.2–0.3 µs/tile`；偏斜 Cube 负载快 Chunk **`4.49×`** / 快 RR **`4.19×`** |
+| **Layer 3 (真实 Attention，借壳 SIMT)** | `probe_layer3_attn_fwd_128x128.py` (`--atomic-mode simt`)<br>`layer3_attn_fwd_128x64_L4096_healthy_npu1_summary.json` | `L=4096, H_q=32, H_kv=4, D=128` BF16，双 Die Per-Die 双游标 + `SSBuffer` Mode 4 | 实测 `128×128` 占 **`234.81–244.06 KiB` > `216 KiB`**（撞 32 KiB SIMT DCache 硬墙）；降 `128×64`（`174.69 KiB`）在健康卡 `NPU 1` 跑通：`vs_zz=0.0e+00`，`causal` 慢 M1.2 `15.7%`（`1082 vs 913 µs`），`flex_burst` 快 **`2.03×`**；并实锤 `DelayedCrossCoreGSS` 在 `scf.while + dynamic_cv_pipeline` 下存在 AB-BA 死锁 Bug |
+| **Layer 3 (终局：纯 SIMD `PIPE_S` 标量原子 `128×128`)** | `probe_layer3_attn_fwd_128x128.py` (`--atomic-mode scalar`, 默认)<br>`layer3_attn_fwd_128x128_scalar_L4096_healthy_npu3_summary.json` | **纯 SIMD CV-Mix (`hivm.vf_mode<SIMD>`)**：Leader AIV0 `PIPE_S` 直发 `llvm.hivm.atom.ADD.G.s32` + `SSBuffer (!llvm.ptr<11>)` + Mode 4 `PIPE_S`（**零 SIMT、0 B UB 税、完整 `248 KiB` UB**） | 健康卡 `NPU 3 (OK)` 满血 **`128×128`**（`234.81 KiB`）全 4 阶段全通，`vs_zz=0.0e+00`、`die_ok=True`：**`causal` `565.77 vs 565.34 µs`（`0.999×` 打平）**、**`doc_skew` `227.58 vs 218.31 µs`（`-4.1%`）**、**`flex_burst` `274.09 vs 595.51 µs`（反超 M1.2 `2.17×`！）** |
 
 ---
 
-## 六、参考信源索引
+## 六、最终架构把关结论与行动项（更新于 2026-12-14）
+
+1. **最优调度架构分工**：
+   - **已知静态 Mask（Causal / SWA）**：保留 **静态双 Die 降序蛇形编排**（短序列/轻 tile 下避免 Q-tile 边界缺少跨 block 流水掩盖的 `4%–10%` 降级）；
+   - **任意动态不规则 Mask（FlexAttention / MoE / 变长稀疏）**：采用 **纯 SIMD `PIPE_S` 标量硬件原子 + Per-Die 双游标 + 3 KB `SSBuffer` Mode 4 动态任务窃取**（零 D2H、零规划核、零 UB 税，满血 `128×128` 直接装下，不规则热点实测 `2.17×` 加速）。
+2. **编译器落地位置**：
+   - **`triton-ascend` / `AscendNPU-IR`（通用底座）**：落入 **`AutoBlockify`**（扩展支持 Per-Die 双游标动态窃取模式）+ 修复标量 `atomic_add` 直落 `llvm.hivm.atom.ADD.G.s32`（去 `sync_block_lock`）+ `SplitMixKernel` `SSBuffer` Mode 4 广播 + 修复 `DelayedCrossCoreGSS` 在 `scf.while + dynamic_cv_pipeline` 下的 AB-BA 序错死锁；
+   - **`torch_npu._inductor`（Attention 专属优化）**：继续落地 `mask_out` UB 解耦缓存（M2.1）、短序列 Tile Cost Model（M2.3）、结构化 Mask 快路径（M2.4）与单瓦片热点列切分（M2.2）。
+3. **热点列切分并行探索（前提：修复原子编译 bug）**：
+   - 单 batch、少 KV heads 场景易出现单个巨型热点列（通常仅需拆给 `2–4` 个核，低并发、规模小）；
+   - 并行探索对比 **独立规约核（强逐位确定性兜底）**、**核内低并发自旋锁（Layer 1 实测 2 核仅 `~0.8 µs`，省一次 kernel launch）** 与 **FP32 硬件原子加** 的实机性能。
+
+---
+
+## 七、参考信源索引
 
 - [NPU Architecture Version 3510 Specification (`npu_arch_3510`)](https://asc.gitcode.com/guide/programming_guide/advanced_programming/hardware_implementation/architecture_spec/npu_arch_3510.html)
 - [SSBuffer Inter-Core Communication (Ascend 950PR/950DT)](https://asc.gitcode.com/guide/operator_practice/simd_operator_impl/fusion_operator_programming/cv_fusion/ssbuffer_feature_scenarios.html)
